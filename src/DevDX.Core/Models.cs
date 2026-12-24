@@ -17,7 +17,7 @@ public sealed class JobStore
     public JobStore(string root)
     {
         Root = Path.GetFullPath(root); Directory.CreateDirectory(Root);
-        db = new SqliteConnectionStringBuilder { DataSource = Path.Combine(Root, "devdx.db") }.ToString();
+        db = new SqliteConnectionStringBuilder { DataSource = Path.Combine(Root, "devdx.db"), Pooling = false }.ToString();
         using var c = Open(); using var q = c.CreateCommand();
         q.CommandText = """
             PRAGMA journal_mode=WAL;
