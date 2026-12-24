@@ -1,0 +1,5 @@
+# v0.1.0 implementation scope
+
+Design baseline: DevDX Basic Design v1.0. Preview is a modular desktop/core implementation; UI and SQLite job store are separate from provider adapters and archive policy. State progression IMPORT → PROBE → DEVELOP → PACKAGE → LOCAL_VERIFY → REVIEW → FINAL_REVIEW → APPROVAL_REQUIRED, or FIX_REQUIRED, PAUSED, BLOCKED or FAILED. The same archive is extracted independently for testing and review; SHA-256 and per-file manifests are checked. Retry creates a new attempt from the archived baseline. Local API integration, external side effects, exact checkpoint recovery, full MVVM and an independent Runner process are deferred. Real CLI calls require a dedicated VM/account and user credentials; built-in sandbox flags do not replace isolation. Project code can contain prompt injection. No production deployment.
+
+Future stages: v0.2 quality history and recovery; v0.3 GitHub project CI; v0.4 Google Drive API/MCP; v0.5 scheduling and budget management; v0.6 TestDX; later FTPDX/SSHDX/RemoDX/CRMDX DX Connect. This preview does not implement those integrations.

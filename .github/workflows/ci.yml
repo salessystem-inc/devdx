@@ -1,0 +1,74 @@
+name: CI and gated preview release
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: devdx-ci-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build desktop
+        run: dotnet build src/DevDX.Desktop/DevDX.Desktop.csproj -c Release
+      - name: Core integration smoke tests (fake AI)
+        run: dotnet run --project tests/DevDX.Smoke/DevDX.Smoke.csproj -c Release
+      - name: Publish Windows x64
+        if: runner.os == 'Windows'
+        run: dotnet publish src/DevDX.Desktop/DevDX.Desktop.csproj -c Release -r win-x64 --self-contained true -o publish
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Package exact commit and verify
+        if: runner.os == 'Windows'
+        run: python scripts/package.py --binary publish
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: devdx-preview
+          path: dist/*
+          if-no-files-found: error
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: devdx-preview
+          path: dist
+      - name: Publish immutable prerelease after successful CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$COMMIT"
+          if gh release view v0.1.0 >/dev/null 2>&1; then
+            echo "v0.1.0 already exists; refusing to overwrite release"
+            exit 0
+          fi
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          gh release create v0.1.0 ./*.zip SHA256SUMS.txt --target "$COMMIT" --prerelease --title "DevDX v0.1.0 Preview" --notes "Initial preview. Windows x64 build and fake-provider integration tests passed CI. Real authenticated CLI smoke tests and physical Windows GUI verification are not performed in CI. See README for limits and safety requirements."
