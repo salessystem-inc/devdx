@@ -8,3 +8,10 @@ dist/
 *.db-wal
 *.db-shm
 .env
+__pycache__/
+*.pyc
+/SOURCE_MANIFEST.sha256
+/SOURCE_TREE.txt
+/SOURCE_COMMIT.txt
+
+/linux-dist/

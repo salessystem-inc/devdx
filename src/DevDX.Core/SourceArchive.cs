@@ -1,85 +1,367 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace DevDX.Core;
 
 public static class SourceArchive
 {
-    const long MaxBytes=2L*1024*1024*1024;
-    const int MaxFiles=100000;
-    static readonly HashSet<string> Ignore=new(StringComparer.OrdinalIgnoreCase){".git","bin","obj","node_modules",".venv","__pycache__",".vs","dist"};
-    static bool Secret(string s)=>s.Equals(".env",StringComparison.OrdinalIgnoreCase)||s.StartsWith(".env.",StringComparison.OrdinalIgnoreCase)||s.Equals("id_rsa",StringComparison.OrdinalIgnoreCase)||s.Equals("id_ed25519",StringComparison.OrdinalIgnoreCase)||s.EndsWith(".pfx",StringComparison.OrdinalIgnoreCase)||s.EndsWith(".pem",StringComparison.OrdinalIgnoreCase)||s.EndsWith(".key",StringComparison.OrdinalIgnoreCase)||s.Equals("credentials.json",StringComparison.OrdinalIgnoreCase);
+    const long MaxBytes = 2L * 1024 * 1024 * 1024;
+    const int MaxEntries = 100000;
+    // bin, obj and dist can contain source files, e.g. bin/console. Import a clean tree.
+    static readonly HashSet<string> Ignore = new(StringComparer.OrdinalIgnoreCase)
+        { ".git", "node_modules", ".venv", "__pycache__", ".vs" };
+    static readonly HashSet<string> Templates = new(StringComparer.OrdinalIgnoreCase)
+        { ".env.example", ".env.sample", ".env.template" };
+    static readonly uint[] CrcTable = CreateCrcTable();
+    static uint[] CreateCrcTable()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < table.Length; i++)
+        {
+            var value = i;
+            for (int bit = 0; bit < 8; bit++) value = (value >> 1) ^ ((value & 1) == 0 ? 0u : 0xEDB88320u);
+            table[i] = value;
+        }
+        return table;
+    }
+
+    static bool Secret(string s) => !Templates.Contains(s) &&
+        (s.Equals(".env", StringComparison.OrdinalIgnoreCase) || s.StartsWith(".env.", StringComparison.OrdinalIgnoreCase) ||
+         s.Equals("id_rsa", StringComparison.OrdinalIgnoreCase) || s.Equals("id_ed25519", StringComparison.OrdinalIgnoreCase) ||
+         s.EndsWith(".pfx", StringComparison.OrdinalIgnoreCase) || s.EndsWith(".pem", StringComparison.OrdinalIgnoreCase) ||
+         s.EndsWith(".key", StringComparison.OrdinalIgnoreCase) || s.Equals("credentials.json", StringComparison.OrdinalIgnoreCase));
+
     static string[] Parts(string path)
     {
-        if(path.Length>500 || path.Contains('\\') || path.StartsWith('/') || path.EndsWith('/')) throw new InvalidDataException("Unsafe archive path");
-        var a=path.Split('/');
-        foreach(var s in a)
-        {
-            if(s.Length==0||s is "." or ".."||s.Length>200||s.EndsWith('.')||s.EndsWith(' ')||s.Any(c=>c<32||"<>:\"|?*".Contains(c))||Regex.IsMatch(s.Split('.')[0],@"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$",RegexOptions.IgnoreCase)) throw new InvalidDataException("Unsafe archive path");
-            if(Secret(s)) throw new InvalidDataException("Potential credential file: remove it before import");
-        }
-        return a;
+        if (path.Length > 500 || path.Contains('\\') || path.StartsWith('/') || path.EndsWith('/'))
+            throw new InvalidDataException("Unsafe archive path");
+        var parts = path.Split('/');
+        foreach (var part in parts)
+            if (part.Length == 0 || part is "." or ".." || part.Length > 200 || part.EndsWith('.') || part.EndsWith(' ') ||
+                part.Any(c => c < 32 || "<>:\"|?*".Contains(c)) ||
+                Regex.IsMatch(part.Split('.')[0], @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", RegexOptions.IgnoreCase))
+                throw new InvalidDataException("Unsafe archive path");
+        return parts;
     }
-    static bool Excluded(string[] parts)=>parts.Any(Ignore.Contains);
-    static void Plain(string p){if((File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0)throw new InvalidDataException("Links/reparse points are not supported");}
-    public static string Hash(string p){using var f=File.OpenRead(p);return Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();}
-    public static SortedDictionary<string,string> Manifest(string root)
+
+    static bool Excluded(string[] parts) => parts.Any(Ignore.Contains);
+    static bool ProjectFile(string path) => Path.GetExtension(path).ToLowerInvariant() is ".csproj" or ".fsproj" or ".vbproj";
+    static Dictionary<string, HashSet<string>> DotNetBuildRoots(IEnumerable<string> files)
     {
-        var result=new SortedDictionary<string,string>(StringComparer.Ordinal); var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase); long bytes=0;
-        Plain(root);
-        void Walk(string dir)
+        var names = files.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var roots = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names.Where(ProjectFile))
         {
-            foreach(var p in Directory.EnumerateFileSystemEntries(dir))
+            var slash = name.LastIndexOf('/');
+            var prefix = slash < 0 ? "" : name[..(slash + 1)];
+            if (!names.Contains(prefix + "obj/project.assets.json") || !names.Contains(prefix + "obj/project.nuget.cache")) continue;
+            if (!roots.TryGetValue(prefix, out var projects)) roots[prefix] = projects = new(StringComparer.OrdinalIgnoreCase);
+            projects.Add(name[(slash + 1)..]);
+        }
+        return roots;
+    }
+    static bool DotNetOutput(string relative, Dictionary<string, HashSet<string>> roots)
+    {
+        foreach (var root in roots)
+        {
+            if (!relative.StartsWith(root.Key, StringComparison.OrdinalIgnoreCase)) continue;
+            var path = relative[root.Key.Length..];
+            if (new[] { "bin/Debug", "bin/Release", "obj/Debug", "obj/Release" }.Any(prefix =>
+                path.Equals(prefix, StringComparison.OrdinalIgnoreCase) || path.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase))) return true;
+            if (path.Equals("obj/project.assets.json", StringComparison.OrdinalIgnoreCase) ||
+                path.Equals("obj/project.nuget.cache", StringComparison.OrdinalIgnoreCase)) return true;
+            foreach (var project in root.Value)
+                if (new[] { ".nuget.g.props", ".nuget.g.targets", ".nuget.dgspec.json" }.Any(suffix =>
+                    path.Equals("obj/" + project + suffix, StringComparison.OrdinalIgnoreCase))) return true;
+        }
+        return false;
+    }
+    static void CheckSecrets(string[] parts)
+    {
+        if (parts.Any(Secret)) throw new InvalidDataException("Potential credential file: remove it before import");
+    }
+    static void Plain(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("Links/reparse points are not supported");
+    }
+    static bool Within(string child, string parent)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return child.Equals(parent, comparison) || child.StartsWith(Path.TrimEndingDirectorySeparator(parent) + Path.DirectorySeparatorChar, comparison);
+    }
+
+    public static string Hash(string path, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        Plain(path);
+        using var input = File.OpenRead(path);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[65536];
+        int count;
+        while ((count = input.Read(buffer)) > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            hash.AppendData(buffer, 0, count);
+        }
+        token.ThrowIfCancellationRequested();
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    public static SortedDictionary<string, string> Manifest(string root, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        var result = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long bytes = 0;
+        int entries = 0;
+        var buildRoots = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        Plain(root);
+        void Walk(string directory)
+        {
+            token.ThrowIfCancellationRequested();
+            var local = Directory.EnumerateFiles(directory).Where(ProjectFile)
+                .Select(path => Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/')).ToList();
+            if (local.Count != 0)
             {
-                Plain(p); var rel=Path.GetRelativePath(root,p).Replace(Path.DirectorySeparatorChar,'/');
-                var parts=Parts(rel); if(Excluded(parts))continue;
-                if(!names.Add(rel))throw new InvalidDataException("Case-insensitive path collision");
-                if(Directory.Exists(p)){Walk(p);continue;}
-                bytes=checked(bytes+new FileInfo(p).Length);if(bytes>MaxBytes||result.Count>=MaxFiles)throw new InvalidDataException("Source size limit exceeded");
-                result.Add(rel,Hash(p));
+                var obj = Path.Combine(directory, "obj");
+                foreach (var marker in new[] { "project.assets.json", "project.nuget.cache" })
+                    if (File.Exists(Path.Combine(obj, marker)))
+                        local.Add(Path.GetRelativePath(root, Path.Combine(obj, marker)).Replace(Path.DirectorySeparatorChar, '/'));
+                foreach (var entry in DotNetBuildRoots(local)) buildRoots[entry.Key] = entry.Value;
+            }
+            foreach (var path in Directory.EnumerateFileSystemEntries(directory))
+            {
+                token.ThrowIfCancellationRequested();
+                var relative = Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/');
+                var parts = Parts(relative);
+                if (Excluded(parts) || DotNetOutput(relative, buildRoots)) continue;
+                CheckSecrets(parts);
+                Plain(path);
+                if (++entries > MaxEntries) throw new InvalidDataException("Source entry limit exceeded");
+                if (!names.Add(relative)) throw new InvalidDataException("Case-insensitive path collision");
+                if (Directory.Exists(path)) { Walk(path); continue; }
+                bytes = checked(bytes + new FileInfo(path).Length);
+                if (bytes > MaxBytes) throw new InvalidDataException("Source size limit exceeded");
+                result.Add(relative, Hash(path, token));
             }
         }
-        Walk(root);return result;
+        Walk(root);
+        return result;
     }
-    public static void Copy(string src,string dst)
+
+    static void CopyBytes(Stream input, Stream output, CancellationToken token, long? expectedLength = null, uint? expectedCrc = null)
     {
-        var manifest=Manifest(src);Directory.CreateDirectory(dst);
-        foreach(var rel in manifest.Keys){var from=Path.Combine(src,rel);var to=Path.Combine(dst,rel);Directory.CreateDirectory(Path.GetDirectoryName(to)!);File.Copy(from,to,false);}
-        if(!Equal(manifest,Manifest(dst)))throw new InvalidDataException("Source changed during copy");
-    }
-    public static bool Equal(SortedDictionary<string,string> a,SortedDictionary<string,string> b)=>a.Count==b.Count&&a.SequenceEqual(b);
-    public static void Extract(string zip,string dst)
-    {
-        if(Directory.Exists(dst)&&Directory.EnumerateFileSystemEntries(dst).Any())throw new IOException("Extraction target must be empty");
-        Directory.CreateDirectory(dst);Plain(dst);using var z=ZipFile.OpenRead(zip);long bytes=0;var names=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-        if(z.Entries.Count>MaxFiles)throw new InvalidDataException("Too many entries");
-        foreach(var e in z.Entries)
+        var buffer = new byte[65536];
+        long length = 0;
+        uint crc = uint.MaxValue;
+        while (true)
         {
-            var directory=e.FullName.EndsWith('/');var rel=directory?e.FullName[..^1]:e.FullName;
-            var parts=Parts(rel);if(((e.ExternalAttributes>>16)&0xF000)==0xA000||(e.ExternalAttributes&0x400)!=0)throw new InvalidDataException("Link entry rejected");
-            for(int i=1;i<=parts.Length;i++){var prefix=string.Join('/',parts.Take(i));if(names.TryGetValue(prefix,out var old)&&old!=prefix)throw new InvalidDataException("Case-insensitive path collision");names[prefix]=prefix;}
-            if(Excluded(parts))continue;
-            var path=Path.Combine(dst,rel); if(directory){Directory.CreateDirectory(path);continue;}
-            bytes=checked(bytes+e.Length);if(bytes>MaxBytes)throw new InvalidDataException("Archive expanded size limit exceeded");
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);using var input=e.Open();using var output=new FileStream(path,FileMode.CreateNew);
-            var buffer=new byte[65536];long n=0;int count;while((count=input.Read(buffer))>0){n+=count;if(n>e.Length)throw new InvalidDataException("Invalid expanded size");output.Write(buffer,0,count);}if(n!=e.Length)throw new InvalidDataException("Truncated archive entry");
+            token.ThrowIfCancellationRequested();
+            var count = input.Read(buffer);
+            if (count == 0) break;
+            length = checked(length + count);
+            if (length > MaxBytes || (expectedLength is long expected && length > expected))
+                throw new InvalidDataException("Invalid expanded size");
+            if (expectedCrc.HasValue)
+                for (int i = 0; i < count; i++) crc = (crc >> 8) ^ CrcTable[(crc ^ buffer[i]) & 0xFF];
+            output.Write(buffer, 0, count);
         }
-        _=Manifest(dst);
+        if (expectedLength is long total && length != total) throw new InvalidDataException("Truncated archive entry");
+        if (expectedCrc is uint checksum && (crc ^ uint.MaxValue) != checksum) throw new InvalidDataException("Archive entry CRC mismatch");
     }
-    public static string Package(string src,string zip)
+
+    public static void Copy(string source, string destination, CancellationToken token = default)
     {
-        var expected=Manifest(src);using(var z=ZipFile.Open(zip,ZipArchiveMode.Create))
-        foreach(var rel in expected.Keys)z.CreateEntryFromFile(Path.Combine(src,rel),rel,CompressionLevel.Optimal);
-        var check=zip+".verify";try{Extract(zip,check);if(!Equal(expected,Manifest(check)))throw new InvalidDataException("ZIP manifest mismatch");}finally{if(Directory.Exists(check))Directory.Delete(check,true);}
-        File.WriteAllLines(zip+".manifest.sha256",expected.Select(p=>p.Value+"  "+p.Key));
-        var sha=Hash(zip);File.WriteAllText(zip+".sha256",sha+"  "+Path.GetFileName(zip)+"\n");return sha;
+        token.ThrowIfCancellationRequested();
+        source = Path.GetFullPath(source);
+        destination = Path.GetFullPath(destination);
+        if (Within(destination, source)) throw new IOException("Copy target must be outside the source tree");
+        if (Directory.Exists(destination) && Directory.EnumerateFileSystemEntries(destination).Any())
+            throw new IOException("Copy target must be empty");
+        var manifest = Manifest(source, token);
+        Directory.CreateDirectory(destination);
+        Plain(destination);
+        foreach (var relative in manifest.Keys)
+        {
+            token.ThrowIfCancellationRequested();
+            var from = Path.Combine(source, relative);
+            var to = Path.Combine(destination, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            Plain(from);
+            using (var input = File.OpenRead(from))
+            using (var output = new FileStream(to, FileMode.CreateNew))
+                CopyBytes(input, output, token);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(to, File.GetUnixFileMode(from) & (UnixFileMode)0x1FF);
+        }
+        if (!Equal(manifest, Manifest(destination, token)) || !Equal(manifest, Manifest(source, token)))
+            throw new InvalidDataException("Source changed during copy");
     }
-    public static bool ProtectedUnchanged(SortedDictionary<string,string> original,SortedDictionary<string,string> current)
+
+    public static bool Equal(SortedDictionary<string, string> first, SortedDictionary<string, string> second) =>
+        first.Count == second.Count && first.SequenceEqual(second);
+
+    // Commands may add outputs, but cannot rewrite the source files under test.
+    public static bool ContainsUnchanged(string root, SortedDictionary<string, string> expected, CancellationToken token = default)
     {
-        static bool Guard(string s)=>s.StartsWith("tests/",StringComparison.OrdinalIgnoreCase)||s.StartsWith(".github/",StringComparison.OrdinalIgnoreCase)||s.Equals("AGENTS.md",StringComparison.OrdinalIgnoreCase)||s.Equals("LICENSE",StringComparison.OrdinalIgnoreCase);
-        return original.Where(x=>Guard(x.Key)).All(x=>current.TryGetValue(x.Key,out var h)&&h==x.Value)
-            &&current.Keys.Where(x=>x.StartsWith(".github/",StringComparison.OrdinalIgnoreCase)).All(original.ContainsKey);
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            Plain(root);
+            foreach (var file in expected)
+            {
+                token.ThrowIfCancellationRequested();
+                var path = root;
+                foreach (var part in Parts(file.Key))
+                {
+                    path = Path.Combine(path, part);
+                    Plain(path);
+                }
+                if (!File.Exists(path) || Hash(path, token) != file.Value) return false;
+            }
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    public static void Extract(string zip, string destination, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (Directory.Exists(destination) && Directory.EnumerateFileSystemEntries(destination).Any())
+            throw new IOException("Extraction target must be empty");
+        using var archive = ZipFile.OpenRead(zip);
+        if (archive.Entries.Count > MaxEntries) throw new InvalidDataException("Too many entries");
+        var buildRoots = DotNetBuildRoots(archive.Entries.Where(entry => !entry.FullName.EndsWith('/')).Select(entry => entry.FullName));
+        var names = new Dictionary<string, (string Name, bool File, bool Explicit)>(StringComparer.OrdinalIgnoreCase);
+        var selected = new List<(ZipArchiveEntry Entry, string Relative, bool Directory)>();
+        long bytes = 0;
+        // Validate the directory before writing any files.
+        foreach (var entry in archive.Entries)
+        {
+            token.ThrowIfCancellationRequested();
+            var directory = entry.FullName.EndsWith('/');
+            var relative = directory ? entry.FullName[..^1] : entry.FullName;
+            var parts = Parts(relative);
+            var kind = (entry.ExternalAttributes >> 16) & 0xF000;
+            if ((entry.ExternalAttributes & 0x400) != 0 || (kind != 0 && kind != 0x8000 && kind != 0x4000))
+                throw new InvalidDataException("Link/special entry rejected");
+            if ((kind == 0x4000 && !directory) || (directory && (entry.Length != 0 || entry.Crc32 != 0)))
+                throw new InvalidDataException("Invalid directory entry");
+            if (Excluded(parts) || DotNetOutput(relative, buildRoots)) continue;
+            CheckSecrets(parts);
+            for (int i = 1; i <= parts.Length; i++)
+            {
+                var prefix = string.Join('/', parts.Take(i));
+                var leaf = i == parts.Length;
+                if (names.TryGetValue(prefix, out var old))
+                {
+                    if (old.Name != prefix) throw new InvalidDataException("Case-insensitive path collision");
+                    if (old.File || (leaf && (!directory || old.Explicit)))
+                        throw new InvalidDataException("Duplicate or conflicting archive entry");
+                }
+                names[prefix] = (prefix, leaf && !directory, leaf || old.Explicit);
+                if (names.Count > MaxEntries) throw new InvalidDataException("Too many source entries");
+            }
+            if (!directory)
+            {
+                bytes = checked(bytes + entry.Length);
+                if (bytes > MaxBytes) throw new InvalidDataException("Archive expanded size limit exceeded");
+            }
+            selected.Add((entry, relative, directory));
+        }
+        Directory.CreateDirectory(destination);
+        Plain(destination);
+        foreach (var item in selected)
+        {
+            token.ThrowIfCancellationRequested();
+            var path = Path.Combine(destination, item.Relative);
+            if (item.Directory) { Directory.CreateDirectory(path); continue; }
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using (var input = item.Entry.Open())
+            using (var output = new FileStream(path, FileMode.CreateNew))
+                CopyBytes(input, output, token, item.Entry.Length, item.Entry.Crc32);
+            if (!OperatingSystem.IsWindows())
+            {
+                var mode = (item.Entry.ExternalAttributes >> 16) & 0x1FF;
+                if (mode != 0) File.SetUnixFileMode(path, (UnixFileMode)(mode | 0x180));
+            }
+        }
+        _ = Manifest(destination, token);
+    }
+
+    public static string Package(string source, string zip, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        source = Path.GetFullPath(source);
+        zip = Path.GetFullPath(zip);
+        if (Within(zip, source)) throw new IOException("Archive target must be outside the source tree");
+        if (File.Exists(zip) || File.Exists(zip + ".sha256") || File.Exists(zip + ".manifest.sha256"))
+            throw new IOException("Archive or sidecar already exists");
+        Directory.CreateDirectory(Path.GetDirectoryName(zip)!);
+        var temporary = zip + ".tmp-" + Guid.NewGuid().ToString("N");
+        var check = temporary + ".verify";
+        var published = new List<string>();
+        try
+        {
+            var expected = Manifest(source, token);
+            using (var archive = ZipFile.Open(temporary, ZipArchiveMode.Create))
+                foreach (var relative in expected.Keys)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var path = Path.Combine(source, relative);
+                    Plain(path);
+                    var entry = archive.CreateEntry(relative, CompressionLevel.Optimal);
+                    if (!OperatingSystem.IsWindows()) entry.ExternalAttributes = (((int)File.GetUnixFileMode(path) & 0x1FF) | 0x8000) << 16;
+                    using var input = File.OpenRead(path);
+                    using var output = entry.Open();
+                    CopyBytes(input, output, token);
+                }
+            Extract(temporary, check, token);
+            if (!Equal(expected, Manifest(check, token)) || !Equal(expected, Manifest(source, token)))
+                throw new InvalidDataException("ZIP manifest mismatch or source changed");
+            var sha = Hash(temporary, token);
+            File.WriteAllLines(temporary + ".manifest.sha256", expected.Select(file => file.Value + "  " + file.Key));
+            File.WriteAllText(temporary + ".sha256", sha + "  " + Path.GetFileName(zip) + "\n");
+            token.ThrowIfCancellationRequested();
+            foreach (var suffix in new[] { "", ".manifest.sha256", ".sha256" })
+            {
+                File.Move(temporary + suffix, zip + suffix);
+                published.Add(zip + suffix);
+            }
+            return sha;
+        }
+        catch
+        {
+            foreach (var path in published) File.Delete(path);
+            throw;
+        }
+        finally
+        {
+            foreach (var suffix in new[] { "", ".manifest.sha256", ".sha256" })
+                if (File.Exists(temporary + suffix)) File.Delete(temporary + suffix);
+            if (Directory.Exists(check)) Directory.Delete(check, true);
+        }
+    }
+
+    static string? TestRoot(string path)
+    {
+        var parts = path.Split('/');
+        for (int i = 0; i < parts.Length - 1; i++)
+            if (parts[i].Equals("test", StringComparison.OrdinalIgnoreCase) || parts[i].Equals("tests", StringComparison.OrdinalIgnoreCase) ||
+                parts[i].EndsWith(".Tests", StringComparison.OrdinalIgnoreCase))
+                return string.Join('/', parts.Take(i + 1)) + "/";
+        return null;
+    }
+
+    public static bool ProtectedUnchanged(SortedDictionary<string, string> original, SortedDictionary<string, string> current)
+    {
+        static bool Guard(string path) => TestRoot(path) != null || path.StartsWith(".github/", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase) || path.Equals("LICENSE", StringComparison.OrdinalIgnoreCase);
+        if (!original.Where(file => Guard(file.Key)).All(file => current.TryGetValue(file.Key, out var hash) && hash == file.Value)) return false;
+        var roots = original.Keys.Select(TestRoot).Where(root => root != null).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return current.Keys.Where(path => path.StartsWith(".github/", StringComparison.OrdinalIgnoreCase) ||
+            roots.Any(root => path.StartsWith(root!, StringComparison.OrdinalIgnoreCase))).All(original.ContainsKey);
     }
 }

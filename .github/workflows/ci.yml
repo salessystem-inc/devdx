@@ -10,6 +10,9 @@ permissions:
 concurrency:
   group: devdx-ci-${{ github.ref }}
   cancel-in-progress: false
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: 'true'
 jobs:
   test:
     strategy:
@@ -18,57 +21,72 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Build desktop
         run: dotnet build src/DevDX.Desktop/DevDX.Desktop.csproj -c Release
-      - name: Core integration smoke tests (fake AI)
+      - name: Core and process regression tests (fake AI)
         run: dotnet run --project tests/DevDX.Smoke/DevDX.Smoke.csproj -c Release
+      - name: Packaging regression tests
+        run: |
+          python scripts/test_package.py
+          python scripts/test_release.py
       - name: Publish Windows x64
         if: runner.os == 'Windows'
         run: dotnet publish src/DevDX.Desktop/DevDX.Desktop.csproj -c Release -r win-x64 --self-contained true -o publish
-      - uses: actions/setup-python@v5
+      - name: Package and verify Windows artifacts
         if: runner.os == 'Windows'
+        run: |
+          python scripts/package.py --binary publish
+          python scripts/verify_release.py --commit "$GITHUB_SHA" --require-binary
+      - name: Package and verify Linux-generated source
+        if: runner.os == 'Linux'
+        run: |
+          python scripts/package.py
+          python scripts/verify_release.py --commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          python-version: '3.12'
-      - name: Package exact commit and verify
-        if: runner.os == 'Windows'
-        run: python scripts/package.py --binary publish
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: devdx-preview
-          path: dist/*
+          name: devdx-preview-${{ runner.os }}-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
   release:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: devdx-preview
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devdx-preview-Windows-${{ github.sha }}
           path: dist
-      - name: Publish immutable prerelease after successful CI
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devdx-preview-Linux-${{ github.sha }}
+          path: linux-dist
+      - name: Verify exact artifacts and publish a new prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ github.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$COMMIT"
-          if gh release view v0.1.0 >/dev/null 2>&1; then
-            echo "v0.1.0 already exists; refusing to overwrite release"
-            exit 0
-          fi
-          cd dist
-          sha256sum -c SHA256SUMS.txt
-          gh release create v0.1.0 ./*.zip SHA256SUMS.txt --target "$COMMIT" --prerelease --title "DevDX v0.1.0 Preview" --notes "Initial preview. Windows x64 build and fake-provider integration tests passed CI. Real authenticated CLI smoke tests and physical Windows GUI verification are not performed in CI. See README for limits and safety requirements."
+        run: python scripts/release.py --commit "$GITHUB_SHA"

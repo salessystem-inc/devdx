@@ -58,9 +58,16 @@ public sealed class JobStore
     }
     public static void Validate(JobConfig c)
     {
+        ArgumentNullException.ThrowIfNull(c);
         if(string.IsNullOrWhiteSpace(c.Name)||c.Name.Length>100||string.IsNullOrWhiteSpace(c.Prompt)||c.Prompt.Length>30000) throw new ArgumentException("Name and prompt required (prompt <= 30000 chars)");
-        if(!Regex.IsMatch(c.Version,@"^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")) throw new ArgumentException("Use numeric x.y.z version");
+        if(c.Name.Any(char.IsControl)||c.Prompt.Contains('\0'))throw new ArgumentException("Name and prompt contain invalid characters");
+        if(c.Version is null||!Regex.IsMatch(c.Version,@"\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z")) throw new ArgumentException("Use numeric x.y.z version");
+        if(c.Source is null||c.Source.Length>32767||c.Source.Contains('\0'))throw new ArgumentException("Invalid source path");
+        foreach(var executable in new[]{c.Agy,c.Codex,c.TestExe})
+            if(string.IsNullOrWhiteSpace(executable)||executable.Length>32767||executable.Contains('\0'))throw new ArgumentException("Developer, reviewer and test executables are required");
+        foreach(var model in new[]{c.AgyModel,c.CodexModel})
+            if(model is null||model.Length>200||model.Any(char.IsControl))throw new ArgumentException("Invalid model name");
         if(c.MaxLoops is <1 or >20 || c.TimeoutMinutes is <1 or >120) throw new ArgumentException("Invalid loop or timeout");
-        if(c.TestArgs is null || c.TestArgs.Length>100 || c.TestArgs.Any(x=>x is null || x.Length>8000)) throw new ArgumentException("Invalid test arguments");
+        if(c.TestArgs is null || c.TestArgs.Length>100 || c.TestArgs.Any(x=>x is null || x.Length>8000||x.Contains('\0'))) throw new ArgumentException("Invalid test arguments");
     }
 }

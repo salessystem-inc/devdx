@@ -1,5 +1,6 @@
 using DevDX.Core;
 using System.IO.Compression;
+if (await ProviderRegression.TryRunFixture(args)) return;
 static void Assert(bool x,string m){if(!x)throw new Exception(m);}
 static void Reject(Action a){try{a();}catch(InvalidDataException){return;}catch(AgentFailure){return;}throw new Exception("Expected rejection");}
 var root=Path.Combine(Path.GetTempPath(),"devdx-test-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);
@@ -24,6 +25,10 @@ try
     await new Engine(store,_=>new Fake()).Run(quota,_=>{},CancellationToken.None);Assert(store.List().Single(x=>x.Id==quota).Attempt==2&&store.List().Single(x=>x.Id==quota).Status=="APPROVAL_REQUIRED","Retry from baseline");
     var limited=store.Create(cfg with{MaxLoops=1});await new Engine(store,_=>new Fake()).Run(limited,_=>{},CancellationToken.None);Assert(store.List().Single(x=>x.Id==limited).Status=="BLOCKED_LIMIT","Loop limit");
     var cancelled=store.Create(cfg);using var cts=new CancellationTokenSource();cts.Cancel();await new Engine(store,_=>new Fake()).Run(cancelled,_=>{},cts.Token);Assert(store.List().Single(x=>x.Id==cancelled).Status=="PAUSED","Cancellation");
+    ArchiveRegression.Run(root);
+    await EngineRegression.Run();
+    await ProviderRegression.Run(root);
+    await RealBuildRegression.Run(root);
     Console.WriteLine("PASS: ZIP integrity, traversal, case collision, review validation, repair, final review, source isolation, protected tests, quota/retry, loop limit, cancellation");
 }
 finally{Directory.Delete(root,true);}
