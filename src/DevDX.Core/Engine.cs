@@ -113,8 +113,9 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                 if (cp.Phase == "DEVELOP")
                 {
                     VerifyInput(root, cp, token);
-                    var operation = Guid.NewGuid().ToString("N");
-                    var work = Path.Combine(iterationRoot, "develop-" + operation);
+                    // Keep generated workspace paths short enough for Windows executable launch.
+                    var operation = Guid.NewGuid().ToString("N")[..16];
+                    var work = Path.Combine(iterationRoot, "d-" + operation);
                     ExtractInput(root, cp, work, token);
                     var inputManifest = SourceArchive.Manifest(work, token);
                     var known = FindingTracker.DescribeForReview(cp.Ledger);
@@ -131,7 +132,7 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                     if (!SourceArchive.ProtectedUnchanged(baselineManifest, current) || !SourceArchive.ProtectedUnchanged(inputManifest, current))
                     { State("BLOCKED_POLICY", "Protected files changed"); return; }
                     if (current.Count == 0) { State("FAILED", "Empty candidate"); return; }
-                    var candidateRoot = Path.Combine(iterationRoot, "candidate-" + operation); Directory.CreateDirectory(candidateRoot);
+                    var candidateRoot = Path.Combine(iterationRoot, "c-" + operation); Directory.CreateDirectory(candidateRoot);
                     var zip = Path.Combine(candidateRoot, "Source_" + version + ".zip");
                     State("PACKAGE", version);
                     var package = SourcePackage.Package(work, zip, new(id, cp.Attempt, cp.Iteration, version), requiredFiles, token);
@@ -144,7 +145,7 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                 if (cp.Phase == "LOCAL_VERIFY")
                 {
                     var zip = FrozenPath(root, cp);
-                    var work = Path.Combine(Path.GetDirectoryName(zip)!, "test-" + Guid.NewGuid().ToString("N"));
+                    var work = Path.Combine(Path.GetDirectoryName(zip)!, "t-" + Guid.NewGuid().ToString("N")[..16]);
                     ExtractFrozen(root, cp, config, work, token);
                     var expected = WorkspaceIntegrity.Capture(work, token);
                     Save(cp with { InFlight = "LOCAL_VERIFY", OperationSequence = cp.OperationSequence + 1 }, "LOCAL_VERIFY", version);
@@ -158,7 +159,7 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                 if (cp.Phase == "REVIEW")
                 {
                     var zip = FrozenPath(root, cp);
-                    var work = Path.Combine(Path.GetDirectoryName(zip)!, "review-" + Guid.NewGuid().ToString("N"));
+                    var work = Path.Combine(Path.GetDirectoryName(zip)!, "r-" + Guid.NewGuid().ToString("N")[..16]);
                     ExtractFrozen(root, cp, config, work, token); var expected = WorkspaceIntegrity.Capture(work, token);
                     var instruction = ReviewInstruction(config, cp, final: false);
                     Save(cp with { InFlight = "REVIEW", OperationSequence = cp.OperationSequence + 1 }, "REVIEW", version);
@@ -175,7 +176,7 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                     if (cp.TestPassed != true || cp.Review?.Complete != true || FindingTracker.HasBlockers(cp.Ledger))
                         throw new AgentFailure("INVALID_CHECKPOINT_GATE");
                     var zip = FrozenPath(root, cp);
-                    var work = Path.Combine(Path.GetDirectoryName(zip)!, "final-" + Guid.NewGuid().ToString("N"));
+                    var work = Path.Combine(Path.GetDirectoryName(zip)!, "f-" + Guid.NewGuid().ToString("N")[..16]);
                     ExtractFrozen(root, cp, config, work, token); var expected = WorkspaceIntegrity.Capture(work, token);
                     var instruction = ReviewInstruction(config, cp, final: true);
                     Save(cp with { InFlight = "FINAL_REVIEW", OperationSequence = cp.OperationSequence + 1 }, "FINAL_REVIEW", version);

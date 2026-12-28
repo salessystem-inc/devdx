@@ -113,7 +113,7 @@ public sealed partial class JobStore
     }
 
     static bool ValidCandidatePath(string? path, int attempt) => path is not null &&
-        Regex.IsMatch(path, @"\Aattempt-" + attempt + @"/iteration-[0-9]{1,2}/candidate-[0-9a-f]{32}/Source_[0-9.]+-rc\.[0-9.]+\.zip\z");
+        Regex.IsMatch(path, @"\Aattempt-" + attempt + @"/iteration-[0-9]{1,2}/(?:candidate-[0-9a-f]{32}|c-[0-9a-f]{16})/Source_[0-9.]+-rc\.[0-9.]+\.zip\z");
 
     public FindingLedger Ledger(string id) => Checkpoint(id)?.Ledger ?? FindingLedger.Empty;
 
