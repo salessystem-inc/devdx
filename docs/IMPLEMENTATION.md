@@ -1,6 +1,6 @@
-# DevDX v0.2.0 — 実装範囲 / Implementation scope
+# DevDX v0.2.1 — 実装範囲 / Implementation scope
 
-設計基準は DevDX 基本設計 v1.0 です。v0.2.0 は Auto-Loop、指摘の永続管理、最終レビュー、標準ソース ZIP、復旧を実装するプレリリースです。開発対象のクラウド連携は後続版です。
+設計基準は DevDX 基本設計 v1.0 です。v0.2.1 は Auto-Loop、指摘の永続管理、最終レビュー、標準ソース ZIP、復旧を実装するプレリリースです。開発対象のクラウド連携は後続版です。
 
 The baseline is DevDX Basic Design v1.0. This prerelease implements Auto-Loop, persistent findings, final-review gates, standard source packages and recovery. Development-project cloud integrations remain future work.
 
@@ -29,6 +29,10 @@ Findings store an `F000001`-style ID, severity, title, path, evidence, state, fi
 - 最終レビューは過去の P0〜P2 の解決も ID と根拠で再確認します。新しい重要指摘は修正ループに戻します。
 
 Developer completion is not verification. Reviewers must explicitly identify resolved IDs with evidence; omission leaves issues unresolved. Unknown/duplicate/conflicting IDs, missing evidence, incomplete-review resolutions and severity downgrades are rejected. Identical review replay is idempotent; final review must follow an independent review of the same candidate and re-confirm every historical P0–P2 fix. No human risk-waiver editor is implemented.
+
+v0.2.1 は、履歴を順に再構成し、指摘一覧の重要度・状態・候補・回数と一致することを確認します。レビュー履歴には対応する候補・工程の受領記録が必要です。不整合な保存データを正常な合格根拠として採用しません。有効な v0.2.0 の修正申告・基準版再試行の履歴形式は保持します。
+
+v0.2.1 reconstructs transitions to check summary severity, state, provenance and counts; review transitions require matching candidate/stage receipts. Inconsistent persisted summaries cannot serve as passing evidence. Valid v0.2.0 repair-claim and baseline-retry histories remain compatible.
 
 通常の合格条件は、ローカルテスト成功、元の候補ファイルがテストで書き換わっていないこと、独立レビュー完了、未解決 P0〜P2 なし、別セッションの最終レビューと過去の重要指摘の解決再確認、ZIP・証跡の整合性です。P3 は残る場合があります。未実行・中断・解析失敗は合格になりません。
 
@@ -63,6 +67,10 @@ Checkpoints store configuration/baseline hashes, attempt/iteration/phase, input/
 再開は明示操作です。未確定な外部処理の二重実行が絶対に起きない保証はありません。再実行されるテストや AI の対象は専用環境に限定してください。停止・異常終了時の切り離された子プロセスまで必ず回収する OS 隔離はありません。
 
 Resume is explicit. Exactly-once execution of an uncertain external operation is not guaranteed; use dedicated execution environments. Detached child processes are not guaranteed to be terminated after cancellation/crash.
+
+再開時は次工程に必要な実行ファイルと認証を確認します。`LOCAL_VERIFY` はテストとレビュー、`REVIEW` / `FINAL_REVIEW` はレビューを確認し、`DECIDE` / `COMPLETE` だけの継続は CLI を呼びません。修正工程へ戻る時点で開発・レビュー・テストの事前確認を行います。新規実行・基準版からの再試行は従来どおり全 CLI を確認します。
+
+Resume probes only remaining dependencies: test/reviewer at `LOCAL_VERIFY`, reviewer at `REVIEW` / `FINAL_REVIEW`, and no CLI for a decision-only `DECIDE` / `COMPLETE` continuation. Re-entering development performs the complete developer/reviewer/test preflight. New runs and baseline restarts retain the full preflight.
 
 同じ保存領域では `runner.lock`、ジョブごとに `run.lock` を使います。別アプリ画面で動いているジョブを起動時の復旧処理で変更しません。別保存領域間の排他はありません。元の入力欄や元ソースを変更しても保存済みジョブは変わらないため、設定変更には新規ジョブを作成します。
 
@@ -108,13 +116,21 @@ Generic `bin`/`obj`/`dist` source is retained. `.git`, `node_modules`, `.venv`, 
 
 Environment templates are allowed; real `.env` variants and common credential/key names are rejected. This is not secret-content scanning. Unsafe paths, links, special/duplicate entries, case collisions, file/directory conflicts, expanded-length and CRC mismatches are rejected.
 
+Unix のソース読込では非ブロッキング・リンク非追跡でファイルを開き、seek できない入力を拒否します。FIFO を通常ファイルとして開いて書込側を無期限に待つことを防ぎます。実 FIFO の回帰テストは Linux で確認し、macOS 用分岐の実行は未確認です。
+
+Unix source reads use nonblocking/no-follow opens and reject non-seekable input, avoiding indefinite waits on FIFO writers. Real FIFO regression tests were exercised on Linux; the macOS branch has not been run.
+
 既存の `test`／`tests`／末尾 `.Tests` の領域、`.github`、ルートの `AGENTS.md`・`LICENSE` を保護します。既存テスト領域への新規ファイル追加も検出します。新規プロジェクトで最初のテストを作ることはできますが、独自のテスト配置や外部設定をすべて検出する機能ではありません。
 
 Existing `test`/`tests`/`*.Tests` roots, `.github`, root `AGENTS.md` and `LICENSE` are protected, including new-file injection into existing test roots. New projects can create initial tests; unconventional paths/configuration are not comprehensively covered.
 
-`WorkspaceIntegrity` は工程前後で、元の各ファイルの SHA-256 と権限属性を比較します。Unix は所有者・グループ・その他の read/write/execute ビット（0x1FF）、Windows は ReadOnly 属性です。テストは追加の出力・キャッシュを許容しますが、元ファイルの変更・削除・リンクへの差し替えを拒否します。独立レビュー・最終レビューでは、空フォルダや除外対象キャッシュを含め、ファイル・フォルダ構成の追加も拒否します。
+開発後は、保護対象の内容と正規化した Unix 実行属性（100644 / 100755）を基準版・前候補の両方と照合します。前候補で初めて作られたテストも、後のループでは保護対象です。Windows 上の梱包は Unix 実行属性を保持できないため 644 に正規化する既存仕様です。
 
-`WorkspaceIntegrity` compares original file hashes and permission attributes before/after each stage: all owner/group/other read/write/execute bits (0x1FF) on Unix, and ReadOnly on Windows. Tests may add outputs/caches but cannot alter/delete/replace original files with links. Independent/final reviews additionally require identical file/directory inventories, including empty folders and normally excluded caches.
+After development, protected content and canonical Unix executable modes (100644 / 100755) are checked against both baseline and previous candidate. Tests first created in an earlier candidate are protected on later iterations. Windows packaging retains the existing 644 normalization because it cannot preserve Unix executable metadata.
+
+`WorkspaceIntegrity` は工程前後で、元の各ファイルの SHA-256 と権限属性、元の各ディレクトリと作業ルートの権限を比較します。Unix は所有者・グループ・その他の read/write/execute と setuid／setgid／sticky ビット（0xFFF）、Windows は ReadOnly 属性です。テストは追加の出力・キャッシュを許容しますが、元ファイルの変更・削除・リンクへの差し替えを拒否します。独立レビュー・最終レビューでは、空フォルダや除外対象キャッシュを含め、ファイル・フォルダ構成の追加も拒否します。
+
+`WorkspaceIntegrity` compares original file hashes/permission attributes and original directory/root permissions before/after each stage: all owner/group/other read/write/execute plus setuid/setgid/sticky bits (0xFFF) on Unix, and ReadOnly on Windows. Tests may add outputs/caches but cannot alter/delete/replace original files with links. Independent/final reviews additionally require identical file/directory inventories, including empty folders and normally excluded caches.
 
 これは処理前後のスナップショット照合です。途中の変更を検査前に元へ戻した場合の検出や、完全な OS 隔離を提供するものではありません。
 
@@ -125,6 +141,10 @@ This is a before/after snapshot comparison; it cannot detect transient changes r
 開発 CLI には UTF-8 の stream-json ユーザーイベントを標準入力で送り、Codex にも標準入力で指示します。シェル展開を使いません。各実行ファイルは AI 呼び出し前に確認します。JSON の重複・未知キー、型・重要度・件数・長さ違反を拒否します。
 
 The developer receives a UTF-8 stream-json user event on stdin; Codex prompts also use stdin. There is no shell interpolation. Executables are validated before AI calls. JSON rejects duplicate/unknown keys, wrong types/severities and excessive counts/lengths.
+
+ログイン状態確認の応答でも利用枠・レート制限を `PAUSED_QUOTA` として保持し、`PAUSED_AUTH` と区別します。再開時に完了済み工程のプロバイダーへ不要な認証確認をしません。
+
+Login probes retain quota/rate-limit failures as `PAUSED_QUOTA`, separately from `PAUSED_AUTH`. Resume does not unnecessarily authenticate providers whose stages have already completed.
 
 停止・タイムアウト・出力超過ではプロセスツリーの終了を試み、子孫が保持するパイプの終了も時間制限します。生ログは保存・別 AI 転送せず、テスト証跡は終了コードです。独立した Runner サービスはありません。
 
@@ -139,6 +159,10 @@ Cancellation, timeouts and output limits attempt process-tree termination; inher
 配布ツールは Python 3.11 以上を使用します。両 OS の CI 成功後、Git blob、必要ファイル、main／タグを照合し、ドラフトへ登録したファイル名・状態・サイズ・SHA-256 を確認して公開します。整合する途中ドラフトは不足ファイルのみ再送します。既存タグ・配布物を上書きしません。
 
 Distribution tools require Python 3.11+. After both CI jobs pass, scripts verify Git blobs, required files, main/tag and draft asset names/state/size/SHA-256 before publication. Compatible partial drafts upload missing assets only. Existing tags/assets are not overwritten.
+
+`verify_release.py` は、ソース ZIP の各エントリを通常ファイルに限定し、Git と同じファイル型・モードを要求します。Windows ZIP も危険パス、リンク、重複、大小文字衝突、ファイル／ディレクトリ競合を拒否します。同梱のライセンス、README、コントリビューションガイド、CHANGELOG、docs の内容を対象コミットと比較します。バイナリ実行コードそのものを Git blob と比較するものではありません。
+
+`verify_release.py` requires ordinary source entries with exact Git file types/modes. Windows ZIPs reject unsafe paths, links, duplicates, case collisions and file/directory conflicts. Bundled license, README, contribution guides, CHANGELOG and docs are compared with the target commit. Executable binary bytes are not compared with source Git blobs.
 
 ## 今後の範囲・未確認事項 / Deferred and unverified behavior
 

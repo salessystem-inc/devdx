@@ -4,7 +4,8 @@ public sealed record WorkspaceSnapshot(
     string Root,
     SortedDictionary<string, string> Manifest,
     SortedDictionary<string, int> Permissions,
-    string[] Entries);
+    string[] Entries,
+    SortedDictionary<string, int> DirectoryPermissions);
 
 /// <summary>Captures an extracted source payload before an external test or reviewer operates on it.</summary>
 public static class WorkspaceIntegrity
@@ -40,12 +41,14 @@ public static class WorkspaceIntegrity
         return path;
     }
 
-    static int Permission(string root, string relative)
+    static int Permission(string root, string relative, bool directory = false)
     {
-        var path = PlainPath(root, relative, directory: false);
+        var path = relative.Length == 0 && directory ? root : PlainPath(root, relative, directory);
+        if (directory && (Plain(path) & FileAttributes.Directory) == 0)
+            throw new InvalidDataException("Workspace directory identity changed");
         return OperatingSystem.IsWindows()
             ? (int)(File.GetAttributes(path) & FileAttributes.ReadOnly)
-            : (int)File.GetUnixFileMode(path) & 0x1FF;
+            : (int)File.GetUnixFileMode(path) & 0xFFF;
     }
 
     // Unlike SourceArchive.Manifest, this inventory does not filter newly added cache/build files.
@@ -89,8 +92,17 @@ public static class WorkspaceIntegrity
             token.ThrowIfCancellationRequested();
             permissions.Add(path, Permission(root, path));
         }
+        var directoryPermissions = new SortedDictionary<string, int>(StringComparer.Ordinal)
+        {
+            [""] = Permission(root, "", directory: true)
+        };
+        foreach (var path in entries.Where(path => path.EndsWith('/')))
+        {
+            token.ThrowIfCancellationRequested();
+            directoryPermissions.Add(path[..^1], Permission(root, path[..^1], directory: true));
+        }
         token.ThrowIfCancellationRequested();
-        return new(root, manifest, permissions, entries);
+        return new(root, manifest, permissions, entries, directoryPermissions);
     }
 
     public static bool Unchanged(string root, WorkspaceSnapshot snapshot, bool allowAddedFiles, CancellationToken token = default)
@@ -98,16 +110,18 @@ public static class WorkspaceIntegrity
         token.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(snapshot);
         root = Path.GetFullPath(root);
-        if (!root.Equals(snapshot.Root, PathComparison) || !snapshot.Manifest.Keys.SequenceEqual(snapshot.Permissions.Keys)) return false;
+        if (!root.Equals(snapshot.Root, PathComparison) || !snapshot.Manifest.Keys.SequenceEqual(snapshot.Permissions.Keys) ||
+            !snapshot.DirectoryPermissions.Keys.SequenceEqual(new[] { "" }.Concat(snapshot.Entries.Where(path => path.EndsWith('/')).Select(path => path[..^1])).Order(StringComparer.Ordinal))) return false;
         try
         {
             if ((Plain(root) & FileAttributes.Directory) == 0) return false;
             if (!allowAddedFiles && !Inventory(root, token).SequenceEqual(snapshot.Entries)) return false;
-            // Check original directories too, including empty ones. Added test output is not walked.
-            foreach (var entry in snapshot.Entries.Where(path => path.EndsWith('/')))
+            // Check the root and original directories, including their permissions and empty ones.
+            // Added test output is not walked.
+            foreach (var entry in snapshot.DirectoryPermissions)
             {
                 token.ThrowIfCancellationRequested();
-                _ = PlainPath(root, entry[..^1], directory: true);
+                if (Permission(root, entry.Key, directory: true) != entry.Value) return false;
             }
             foreach (var entry in snapshot.Permissions)
             {

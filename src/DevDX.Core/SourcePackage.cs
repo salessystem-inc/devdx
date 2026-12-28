@@ -99,9 +99,26 @@ public static class SourcePackage
     static string TextTree(SortedDictionary<string, string> files) => string.Concat(files.Keys.Select(path => path + "\n"));
     static string TextModes(SortedDictionary<string, int> modes) => string.Concat(modes.Select(file => (file.Value == 0x1ED ? "100755" : "100644") + "  " + file.Key + "\n"));
     static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Utf8.GetBytes(text))).ToLowerInvariant();
-    static string ReadUtf8(string path)
+    static string ReadUtf8(string path, CancellationToken token)
     {
-        try { return Utf8.GetString(File.ReadAllBytes(path)); }
+        try
+        {
+            using var input = SourceArchive.OpenSourceRead(path, token);
+            var length = input.Length;
+            if (length > 60000000) throw new InvalidDataException("Package metadata size limit exceeded");
+            var bytes = new byte[checked((int)length)];
+            var offset = 0;
+            while (offset < bytes.Length)
+            {
+                token.ThrowIfCancellationRequested();
+                var count = input.Read(bytes, offset, Math.Min(65536, bytes.Length - offset));
+                if (count == 0) throw new InvalidDataException("Package metadata size changed during verification");
+                offset += count;
+            }
+            token.ThrowIfCancellationRequested();
+            if (input.ReadByte() != -1) throw new InvalidDataException("Package metadata size changed during verification");
+            return Utf8.GetString(bytes);
+        }
         catch (DecoderFallbackException e) { throw new InvalidDataException("Package metadata must be UTF-8 without a BOM", e); }
     }
     static void MetadataSizeValid(string path, long length)
@@ -142,7 +159,7 @@ public static class SourcePackage
     static void CopyFile(string path, Stream output, long expectedLength, CancellationToken token)
     {
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("Source link rejected");
-        using var input = File.OpenRead(path);
+        using var input = SourceArchive.OpenSourceRead(path, token);
         var buffer = new byte[65536];
         long copied = 0;
         int count;
@@ -241,7 +258,8 @@ public static class SourcePackage
     public static bool IsStandardPackage(string zip, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        using var archive = ZipFile.OpenRead(zip);
+        using var zipInput = SourceArchive.OpenSourceRead(zip, token);
+        using var archive = new ZipArchive(zipInput, ZipArchiveMode.Read);
         if (archive.Entries.Count > 100000) throw new InvalidDataException("Too many ZIP entries");
         return archive.Entries.Any(entry => Reserved(entry.FullName.Replace('\\', '/')));
     }
@@ -267,7 +285,8 @@ public static class SourcePackage
         var initialHash = SourceArchive.Hash(zip, token);
         string[] members;
         var modes = new SortedDictionary<string, int>(StringComparer.Ordinal);
-        using (var archive = ZipFile.OpenRead(zip))
+        using (var zipInput = SourceArchive.OpenSourceRead(zip, token))
+        using (var archive = new ZipArchive(zipInput, ZipArchiveMode.Read))
         {
             if (archive.Entries.Count > 100000 || archive.Entries.Any(entry => entry.FullName.EndsWith('/')))
                 throw new InvalidDataException("Unexpected source package entries");
@@ -310,7 +329,7 @@ public static class SourcePackage
         Metadata metadata;
         try
         {
-            var metadataText = ReadUtf8(Path.Combine(extracted, MetadataPath));
+            var metadataText = ReadUtf8(Path.Combine(extracted, MetadataPath), token);
             using var document = JsonDocument.Parse(metadataText, new JsonDocumentOptions { MaxDepth = 8 });
             UniqueProperties(document.RootElement);
             metadata = JsonSerializer.Deserialize<Metadata>(metadataText, Json) ?? throw new InvalidDataException("Package metadata missing");
@@ -323,7 +342,7 @@ public static class SourcePackage
             metadata.FileCount != sourceFiles.Count || sourceFiles.Count == 0)
             throw new InvalidDataException("Invalid source package contract");
         RequiredPresent(sourceFiles, metadata.RequiredFiles);
-        var modesText = ReadUtf8(Path.Combine(extracted, ModesPath));
+        var modesText = ReadUtf8(Path.Combine(extracted, ModesPath), token);
         var modeLines = modesText.Split('\n');
         if (modeLines.Length != sourceFiles.Count + 1 || modeLines[^1] != "") throw new InvalidDataException("Invalid source mode manifest");
         int index = 0;
@@ -341,9 +360,9 @@ public static class SourcePackage
         }
         if (archiveModes is not null && !declaredModes.SequenceEqual(archiveModes)) throw new InvalidDataException("ZIP permissions do not match package metadata");
         var manifest = TextManifest(sourceFiles);
-        if (metadata.SourceSha256 != Digest(manifest) || ReadUtf8(Path.Combine(extracted, ManifestPath)) != manifest ||
-            ReadUtf8(Path.Combine(extracted, TreePath)) != TextTree(sourceFiles) ||
-            ReadUtf8(Path.Combine(extracted, GuidePath)) != Guide)
+        if (metadata.SourceSha256 != Digest(manifest) || ReadUtf8(Path.Combine(extracted, ManifestPath), token) != manifest ||
+            ReadUtf8(Path.Combine(extracted, TreePath), token) != TextTree(sourceFiles) ||
+            ReadUtf8(Path.Combine(extracted, GuidePath), token) != Guide)
             throw new InvalidDataException("Source package manifest or metadata mismatch");
         token.ThrowIfCancellationRequested();
         return metadata;

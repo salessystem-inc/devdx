@@ -1,9 +1,19 @@
 using DevDX.Core;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 
 static class ArchiveRegression
 {
+    [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]
+    static extern int MakeFifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+
     static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
+    static void RejectPromptly(Action action)
+    {
+        var result = Task.Run(() => Reject(action));
+        Assert(result.Wait(TimeSpan.FromSeconds(5)), "Special source file must be rejected without waiting for a reader/writer");
+        result.GetAwaiter().GetResult();
+    }
     static void Reject(Action action)
     {
         try { action(); }
@@ -131,6 +141,30 @@ static class ArchiveRegression
         }
         Assert(SourceArchive.ProtectedUnchanged(new(StringComparer.Ordinal) { ["app.cs"] = "a" }, new(StringComparer.Ordinal) { ["app.cs"] = "b", ["tests/new_test.cs"] = "c" }), "Allow initial tests for a new project");
 
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            var special = Path.Combine(root, "special-source"); Directory.CreateDirectory(special);
+            var fifo = Path.Combine(special, "named-pipe");
+            Assert(MakeFifo(fifo, 0x180) == 0, "Create a real Unix FIFO for the no-hang regression");
+            RejectPromptly(() => SourceArchive.Hash(fifo));
+            RejectPromptly(() => SourceArchive.Manifest(special));
+            RejectPromptly(() => SourceArchive.Copy(special, Path.Combine(root, "fifo-copy")));
+            RejectPromptly(() => SourceArchive.Package(special, Path.Combine(root, "fifo-source.zip")));
+            RejectPromptly(() => SourceArchive.Extract(fifo, Path.Combine(root, "fifo-extract")));
+            RejectPromptly(() => SourcePackage.IsStandardPackage(fifo));
+            RejectPromptly(() => SourcePackage.Import(fifo, Path.Combine(root, "fifo-import")));
+            RejectPromptly(() => SourcePackage.Package(special, Path.Combine(root, "fifo-standard.zip"),
+                new PackageContext("4e4dc1c1f04f4d078dba38b14b530993", 1, 1, "0.2.1-rc.1.1")));
+            RejectPromptly(() => WorkspaceIntegrity.Capture(special));
+            Assert(!File.Exists(Path.Combine(root, "fifo-source.zip")) && !File.Exists(Path.Combine(root, "fifo-standard.zip")),
+                "Nonseekable source cannot publish a partial source candidate");
+            // Hashing also remains bounded for seekable streams whose length would exceed source/ZIP limits.
+            var oversized = Path.Combine(root, "oversized");
+            using (var file = File.Create(oversized)) file.SetLength(2L * 1024 * 1024 * 1024 + 513L * 1024 * 1024);
+            RejectPromptly(() => SourceArchive.Hash(oversized));
+            File.Delete(oversized);
+        }
+
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         Cancelled(() => SourceArchive.Manifest(source, cancellation.Token));
@@ -140,6 +174,6 @@ static class ArchiveRegression
         var cancelledZip = Path.Combine(root, "cancel-package.zip");
         Cancelled(() => SourceArchive.Package(source, cancelledZip, cancellation.Token));
         Assert(!File.Exists(cancelledZip), "Cancelled package is not published");
-        Console.WriteLine("PASS: archive source preservation, scoped .NET outputs, template policy, safe publication, invalid ZIPs, candidate immutability, test injection guards, cancellation");
+        Console.WriteLine("PASS: archive source preservation, scoped .NET outputs, template policy, safe publication, invalid ZIPs, FIFO/nonseekable source rejection, bounded hashing, candidate immutability, test injection guards, cancellation");
     }
 }

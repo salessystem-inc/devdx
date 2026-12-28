@@ -62,6 +62,7 @@ public static class FindingRegression
         var fallback = FindingTracker.Apply(first, new Review(true, [new("P2", " Retain   all source ", "SRC/import.cs", "Still missing the file.")]), Hash2, 2, "REVIEW");
         Check(fallback.Findings.Length == 2 && fallback.Findings[0].Id == "F000001", "Normalized identity fallback");
         CheckInvalidReports(first, resolution, stagnant);
+        CheckHistoryIntegrity(first, claimed, omitted, verified, restarted);
         var levels = FindingTracker.Apply(FindingLedger.Empty, new Review(true,
             Enumerable.Range(0,4).Select(i => new Finding("P"+i, "Issue "+i, "src/app.cs", "Evidence "+i)).ToArray()), Hash1, 1, "REVIEW");
         Check(levels.Findings.Select(x => x.Severity).SequenceEqual(new[]{"P0","P1","P2","P3"}), "All severity levels persist");
@@ -71,7 +72,45 @@ public static class FindingRegression
         Check(!FindingTracker.FinalConfirmed(allFixed,new Review(true,[],critical.Take(2).ToArray())), "Final cannot omit one historical blocker");
         using var prompt = JsonDocument.Parse(FindingTracker.DescribeForReview(allFixed));
         Check(prompt.RootElement.GetArrayLength() == 4 && prompt.RootElement[0].GetProperty("id").GetString() == "F000001", "Known context includes stable IDs");
-        Console.WriteLine("PASS: persistent P0-P3 ledger, explicit independent resolutions, final reconfirmation, recurrence, omission and severity guards, stagnation and idempotent receipts");
+        Console.WriteLine("PASS: persistent P0-P3 ledger, independent resolutions, final reconfirmation, recurrence, omission/severity guards, stagnation, idempotent receipts and summary/history/receipt consistency");
+    }
+
+    static void CheckHistoryIntegrity(FindingLedger first, FindingLedger claimed, FindingLedger omitted,
+        FindingLedger verified, FindingLedger restarted)
+    {
+        // v0.2.0 accepted a summary-only P2 -> P3 edit despite the original P2 history/receipt,
+        // allowing an empty final review to pass. Neither reopening a checkpoint nor receipt
+        // replay may turn an inconsistent finding summary into independent evidence.
+        var downgraded = first with { Findings = [first.Findings[0] with { Severity = "P3" }, first.Findings[1]] };
+        Reject(() => FindingTracker.Validate(downgraded), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Apply(downgraded, new(true, []), Hash1, 1, "FINAL_REVIEW"), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.FinalConfirmed(downgraded, new(true, [])), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(first with { Findings = [first.Findings[0] with
+            { Status = FindingTracker.VerifiedFixed, UnresolvedIterations = 0 }, first.Findings[1]] }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(omitted with { Findings = [omitted.Findings[0] with
+            { UnresolvedIterations = 1 }, omitted.Findings[1]] }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(verified with { Findings = [verified.Findings[0] with
+            { LastCandidate = Hash3 }, verified.Findings[1]] }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(first with { Findings = [first.Findings[0] with
+            { FirstCandidate = Hash3 }, first.Findings[1]] }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(first with { History = [] }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(first with { Receipts = [] }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(first with { History = [first.History[0] with
+            { FromStatus = FindingTracker.Open }, first.History[1]] }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(verified with { Receipts = verified.Receipts!.Reverse().ToArray() }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(verified with { History = verified.History.Reverse().ToArray() }), "INVALID_FINDING_LEDGER");
+        Reject(() => FindingTracker.Validate(first with { Receipts = [first.Receipts![0] with
+            { Candidate = Hash3 }] }), "INVALID_FINDING_LEDGER");
+        foreach (var valid in new[] { first, claimed, omitted, verified, restarted })
+        {
+            var restored = JsonSerializer.Deserialize<FindingLedger>(JsonSerializer.Serialize(valid))!;
+            FindingTracker.Validate(restored);
+        }
+        var restartedClaim = FindingTracker.MarkFixClaimed(restarted, Hash3, 3);
+        FindingTracker.Validate(restartedClaim);
+        var retry = FindingTracker.Apply(restartedClaim, new(true, [Bug(id: "F000001")]), Hash3, 3, "REVIEW");
+        FindingTracker.Validate(retry);
+        Check(retry.Findings[0].UnresolvedIterations == 1, "History reconstruction preserves baseline retry counting");
     }
 
     static void CheckInvalidReports(FindingLedger first, FindingResolution resolution, FindingLedger stagnant)

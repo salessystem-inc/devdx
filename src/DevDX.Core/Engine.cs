@@ -89,17 +89,24 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                 Save(cp, "DEVELOP", "1/" + config.MaxLoops);
             }
             var agents = factory?.Invoke(config) ?? new CliAgents(config);
-            if (agents is CliAgents cli && cp.Phase is not ("DECIDE" or "COMPLETE"))
+            var cli = agents as CliAgents;
+            var developmentProbed = false;
+            if (cli is not null && cp.Phase is not ("DECIDE" or "COMPLETE"))
             {
                 State("PROBE");
-                await cli.Probe(root, token); token.ThrowIfCancellationRequested();
+                await cli.Probe(root, token, requireDeveloper: cp.Phase == "DEVELOP",
+                    requireReviewer: true, requireTest: cp.Phase is "DEVELOP" or "LOCAL_VERIFY");
+                token.ThrowIfCancellationRequested();
+                developmentProbed = cp.Phase == "DEVELOP";
             }
             var baselineWork = Path.Combine(root, "attempt-" + cp.Attempt, "baseline-check-" + Guid.NewGuid().ToString("N"));
             SortedDictionary<string, string> baselineManifest;
+            SortedDictionary<string, string> baselineModes;
             try
             {
                 SourceArchive.Extract(Path.Combine(root, "baseline.zip"), baselineWork, token);
                 baselineManifest = SourceArchive.Manifest(baselineWork, token);
+                baselineModes = PortableModes(baselineWork, baselineManifest, token);
             }
             finally { if (Directory.Exists(baselineWork)) Directory.Delete(baselineWork, true); }
             var requiredFiles = SourcePackage.ResolveRequiredFiles(config.PackageTemplate, config.RequiredFiles);
@@ -112,12 +119,22 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                 var version = config.Version + "-rc." + cp.Attempt + "." + cp.Iteration;
                 if (cp.Phase == "DEVELOP")
                 {
+                    // A resumed review/decision can request another repair. Re-entering development
+                    // requires the full preflight even if completed providers were skipped earlier.
+                    if (cli is not null && !developmentProbed)
+                    {
+                        State("PROBE");
+                        await cli.Probe(root, token);
+                        token.ThrowIfCancellationRequested();
+                        developmentProbed = true;
+                    }
                     VerifyInput(root, cp, token);
                     // Keep generated workspace paths short enough for Windows executable launch.
                     var operation = Guid.NewGuid().ToString("N")[..16];
                     var work = Path.Combine(iterationRoot, "d-" + operation);
                     ExtractInput(root, cp, work, token);
                     var inputManifest = SourceArchive.Manifest(work, token);
+                    var inputModes = PortableModes(work, inputManifest, token);
                     var known = FindingTracker.DescribeForReview(cp.Ledger);
                     if (known.Length + cp.Feedback.Length > 100000) { State("BLOCKED_REVIEW_SIZE", "Known findings exceed repair input limit"); return; }
                     var instruction = "Implement only the following user requirements. Preserve existing tests, CI workflows, AGENTS.md and LICENSE. " +
@@ -129,15 +146,18 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
                     await agents.Develop(work, instruction, token);
                     token.ThrowIfCancellationRequested();
                     var current = SourceArchive.Manifest(work, token);
-                    if (!SourceArchive.ProtectedUnchanged(baselineManifest, current) || !SourceArchive.ProtectedUnchanged(inputManifest, current))
-                    { State("BLOCKED_POLICY", "Protected files changed"); return; }
+                    var currentModes = PortableModes(work, current, token);
+                    if (!SourceArchive.ProtectedUnchanged(baselineManifest, current) || !SourceArchive.ProtectedUnchanged(inputManifest, current) ||
+                        !SourceArchive.ProtectedUnchanged(baselineModes, currentModes) || !SourceArchive.ProtectedUnchanged(inputModes, currentModes))
+                    { State("BLOCKED_POLICY", "Protected files or executable modes changed"); return; }
                     if (current.Count == 0) { State("FAILED", "Empty candidate"); return; }
                     var candidateRoot = Path.Combine(iterationRoot, "c-" + operation); Directory.CreateDirectory(candidateRoot);
                     var zip = Path.Combine(candidateRoot, "Source_" + version + ".zip");
                     State("PACKAGE", version);
                     var package = SourcePackage.Package(work, zip, new(id, cp.Attempt, cp.Iteration, version), requiredFiles, token);
                     token.ThrowIfCancellationRequested();
-                    if (!SourceArchive.Equal(current, SourceArchive.Manifest(work, token))) throw new AgentFailure("SOURCE_CHANGED");
+                    if (!SourceArchive.Equal(current, SourceArchive.Manifest(work, token)) ||
+                        !SourceArchive.Equal(currentModes, PortableModes(work, current, token))) throw new AgentFailure("SOURCE_CHANGED");
                     var frozen = new FrozenSource(Path.GetRelativePath(root, zip).Replace(Path.DirectorySeparatorChar, '/'), package.Sha256, package.SourceSha256, version);
                     var ledger = FindingTracker.MarkFixClaimed(cp.Ledger, package.Sha256, cp.TotalIteration);
                     Save(cp with { Phase = "LOCAL_VERIFY", Frozen = frozen, Ledger = ledger, InFlight = "" }, "LOCAL_VERIFY", version);
@@ -230,6 +250,24 @@ public sealed class Engine(JobStore store, Func<JobConfig, IAgents>? factory = n
         catch (AgentFailure e) { State(e.Code.StartsWith("PAUSED_") ? e.Code : e.Code.StartsWith("INVALID_CHECKPOINT") ? "BLOCKED_INTEGRITY" : "FAILED", e.Code); }
         catch (InvalidDataException e) { State("BLOCKED_INTEGRITY", e.Message); }
         catch (Exception e) { State("FAILED", e.GetType().Name); }
+    }
+
+    // File contents alone cannot protect a runnable test or CI script: removing its executable
+    // bit changes the delivered behavior without changing its SHA-256. Compare the same portable
+    // 644/755 mode distinction as SourcePackage, including tests created in an earlier iteration.
+    // Windows cannot retain Unix executable metadata; its package mode remains 644.
+    static SortedDictionary<string, string> PortableModes(string root, SortedDictionary<string, string> manifest, CancellationToken token)
+    {
+        var modes = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var path in manifest.Keys)
+        {
+            token.ThrowIfCancellationRequested();
+            var executable = !OperatingSystem.IsWindows() &&
+                (File.GetUnixFileMode(Path.Combine(root, path)) &
+                 (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+            modes.Add(path, executable ? "100755" : "100644");
+        }
+        return modes;
     }
 
     static string VerifyBaseline(string root, string? expected, CancellationToken token)

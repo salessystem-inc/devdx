@@ -190,19 +190,29 @@ public sealed class CliAgents(JobConfig config) : IAgents
         if (result.ExitCode != 0) throw new AgentFailure(FailureCode(result.Error + "\n" + result.Output));
     }
 
-    public async Task Probe(string cwd, CancellationToken token)
+    public async Task Probe(string cwd, CancellationToken token, bool requireDeveloper = true,
+        bool requireReviewer = true, bool requireTest = true)
     {
-        // Validate the test before starting an authenticated developer call.
-        ProcessRunner.ValidateExecutable(config.Agy);
-        ProcessRunner.ValidateExecutable(config.Codex);
-        ProcessRunner.ValidateExecutable(config.TestExe);
-        var agy = await ProcessRunner.Run(config.Agy, ["login", "--status"], cwd, 1, token);
-        if (agy.ExitCode != 0)
-            throw new AgentFailure(FailureCode(agy.Output + "\n" + agy.Error) is "PAUSED_QUOTA" ? "PAUSED_QUOTA" : "PAUSED_AUTH");
-        var codex = await ProcessRunner.Run(config.Codex, ["login", "status"], cwd, 1, token);
-        if (codex.ExitCode != 0) throw new AgentFailure("PAUSED_AUTH");
-        if (!(codex.Output + "\n" + codex.Error).Contains("ChatGPT", StringComparison.OrdinalIgnoreCase))
-            throw new AgentFailure("CODEX_SUBSCRIPTION_LOGIN_REQUIRED");
+        token.ThrowIfCancellationRequested();
+        // A saved review may no longer need a developer login or a test executable.
+        // New development still validates every dependency before spending a call.
+        if (requireDeveloper) ProcessRunner.ValidateExecutable(config.Agy);
+        if (requireReviewer) ProcessRunner.ValidateExecutable(config.Codex);
+        if (requireTest) ProcessRunner.ValidateExecutable(config.TestExe);
+        if (requireDeveloper)
+        {
+            var agy = await ProcessRunner.Run(config.Agy, ["login", "--status"], cwd, 1, token);
+            if (agy.ExitCode != 0)
+                throw new AgentFailure(FailureCode(agy.Output + "\n" + agy.Error) is "PAUSED_QUOTA" ? "PAUSED_QUOTA" : "PAUSED_AUTH");
+        }
+        if (requireReviewer)
+        {
+            var codex = await ProcessRunner.Run(config.Codex, ["login", "status"], cwd, 1, token);
+            if (codex.ExitCode != 0)
+                throw new AgentFailure(FailureCode(codex.Output + "\n" + codex.Error) is "PAUSED_QUOTA" ? "PAUSED_QUOTA" : "PAUSED_AUTH");
+            if (!(codex.Output + "\n" + codex.Error).Contains("ChatGPT", StringComparison.OrdinalIgnoreCase))
+                throw new AgentFailure("CODEX_SUBSCRIPTION_LOGIN_REQUIRED");
+        }
     }
 
     public async Task Develop(string workspace, string instruction, CancellationToken token)

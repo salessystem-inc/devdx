@@ -13,11 +13,15 @@
 
 DevDX is a local AI development orchestrator by Sales System Inc. It coordinates an Antigravity developer, a user-configured local test, independent Codex review, repair iterations and a fresh final review, then saves a complete source ZIP with evidence for human assessment.
 
-- **Version**: `v0.2.0` prerelease
+- **Version**: `v0.2.1` prerelease
 - **Distribution target**: Windows 11 x64; core/packaging CI runs on Windows and Ubuntu
 - **Author**: [Sales System Inc.](https://salessystem.co.jp/)
 - **Repository**: [salessystem-inc/devdx](https://github.com/salessystem-inc/devdx)
 - **License**: [MIT License](./LICENSE)
+
+## v0.2.1 fixes
+
+This maintenance release retains v0.2.0 functionality and fixes recovery requiring completed-stage CLIs, inconsistent finding summaries/history, protected executable-mode changes, and Unix FIFO read hangs. It also verifies workspace-directory permissions and distribution ZIP types, modes and bundled documents. See the [v0.2.1 release notes](./docs/releases/v0.2.1.md) and [review record](./docs/REVIEW_v0.2.1.md).
 
 ## Key features — Auto-Loop
 
@@ -36,8 +40,8 @@ Get the Windows build or complete source from [Releases](https://github.com/sale
 
 | File | Purpose |
 |---|---|
-| `DevDX_v0.2.0_Windows_x64.zip` | Portable Windows executable with the .NET runtime |
-| `DevDX_v0.2.0_COMPLETE_SOURCE.zip` | Source, tests, CI, distribution scripts and bilingual documentation |
+| `DevDX_v0.2.1_Windows_x64.zip` | Portable Windows executable with the .NET runtime |
+| `DevDX_v0.2.1_COMPLETE_SOURCE.zip` | Source, tests, CI, distribution scripts and bilingual documentation |
 | `SHA256SUMS.txt` | ZIP integrity checksums |
 
 Extract the Windows ZIP and run `DevDX.exe`. The app does not require the .NET SDK to start. Install the SDKs/tools required by your development project's build and tests separately. No signed installer is included.
@@ -56,7 +60,7 @@ Antigravity must support its official `stream-json` input/output mode. The Codex
 
 P0 covers data loss or serious security issues, P1 major feature failure, P2 important practical defects, and P3 minor issues or improvements. The normal passing gate requires **no unresolved P0, P1 or P2 findings**. P3 findings can remain in the history.
 
-Each candidate has a separate ZIP and separate extraction directories for tests, independent review and final review. Verification checks successful test exit, unchanged original candidate content/permission attributes after testing, unchanged review files/directory inventory and consistent ZIP/evidence. An invalid response or a review reporting important uncovered areas cannot pass.
+Each candidate has a separate ZIP and separate extraction directories for tests, independent review and final review. Verification checks successful test exit, unchanged original candidate content/permission attributes and original directory/root permissions after testing, unchanged review files/directory inventory and consistent ZIP/evidence. An invalid response or a review reporting important uncovered areas cannot pass. Finding summary severity, status and counts are also checked against persisted transitions and review receipts.
 
 `APPROVAL_REQUIRED` means a candidate is ready for human assessment. It does not guarantee defect-free software or indicate that publication/deployment has completed.
 
@@ -72,7 +76,7 @@ See the [implementation scope](./docs/IMPLEMENTATION.md) for recovery validation
 
 The **Jobs and quality** tab shows unresolved P0–P3 counts, finding evidence/history and saved settings.
 
-- **Resume checkpoint** checks saved state/source and continues the same attempt. An operation with no committed result reruns in a fresh workspace. Opening the app never starts AI calls automatically.
+- **Resume checkpoint** checks saved state/source and continues the same attempt. An operation with no committed result reruns in a fresh workspace. Opening the app never starts AI calls automatically. Resume checks CLIs needed by remaining stages; returning to development requires a fresh complete preflight.
 - **Restart from baseline** starts a new attempt from the preserved baseline. Finding history is retained and prior fix verification must be repeated. Use this for v0.1 jobs without checkpoints.
 - The **standard** template adds `.devdx-package/` metadata to source. The **OSS** template requires `README.md`, `LICENSE`, `VERSION` and `CHANGELOG.md`, with optional additional required paths. Existing licenses/documents are not overwritten.
 
@@ -83,7 +87,7 @@ A standard ZIP includes a file list, SHA-256 manifest, file modes and job/candid
 - Generic `bin`, `obj` and `dist` paths are retained because they can contain source. `.git`, `node_modules`, `.venv`, `__pycache__` and `.vs` are excluded.
 - A .NET project plus both `obj/project.assets.json` and `obj/project.nuget.cache` enables exclusion of corresponding standard `Debug`/`Release` outputs and NuGet-generated files. Clean unwanted build outputs before importing other layouts.
 - `.env.example`, `.env.sample` and `.env.template` are allowed. Actual `.env` variants and common credential/key filenames are rejected. This is **a filename policy, not a content secret scanner**. Allowed templates must contain no real secrets.
-- Unsafe paths, links/reparse points, conflicting ZIP entries and CRC mismatches are rejected. Existing tests, CI, root `AGENTS.md` and `LICENSE` are compared to the baseline; protection does not cover every test framework/configuration.
+- Unsafe paths, links/reparse points, conflicting ZIP entries and CRC mismatches are rejected. Unix FIFOs are rejected without waiting for a writer. Existing tests, CI, root `AGENTS.md` and `LICENSE` are compared to the baseline and prior candidate for content and Unix executable-mode changes; protection does not cover every test framework/configuration.
 
 ## Build and verify from source
 
@@ -113,7 +117,7 @@ Source distribution ZIPs contain `SOURCE_COMMIT.txt`, `SOURCE_TREE.txt` and `SOU
 
 Main pushes and pull requests build and test on Windows/Ubuntu. High/critical NuGet vulnerability warnings fail the build. A main-push release proceeds only after both OS jobs succeed, artifacts match committed Git blobs and the source distribution ZIPs generated on both operating systems are identical.
 
-Publication uses a draft, verifies remote asset names/sizes/SHA-256 values and then publishes. A compatible partial draft can upload only missing assets; existing tags/assets are not overwritten. See [Actions](https://github.com/salessystem-inc/devdx/actions) for outcomes and [Releases](https://github.com/salessystem-inc/devdx/releases) for published files.
+Before publication, source ZIP file types/modes are checked against Git; Windows ZIP paths/types/collisions and bundled document bytes are also verified. Publication uses a draft, verifies remote asset names/sizes/SHA-256 values and then publishes. A compatible partial draft can upload only missing assets; existing tags/assets are not overwritten. See [Actions](https://github.com/salessystem-inc/devdx/actions) for outcomes and [Releases](https://github.com/salessystem-inc/devdx/releases) for published files.
 
 This CI supports **development and distribution of DevDX itself**. Application integrations for development-project GitHub/Actions, Google Drive/MCP, TestDX and FTPDX/SSHDX/RemoDX remain future work.
 

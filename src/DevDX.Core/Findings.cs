@@ -63,7 +63,8 @@ public static class FindingTracker
     public static void Validate(FindingLedger ledger)
     {
         if (ledger is null || ledger.Findings is null || ledger.History is null ||
-            ledger.Findings.Length > MaxTrackedFindings || ledger.History.Length > MaxHistoryEntries)
+            ledger.Findings.Length > MaxTrackedFindings || ledger.History.Length > MaxHistoryEntries ||
+            (ledger.Receipts?.Length ?? 0) > MaxHistoryEntries)
             throw new AgentFailure("INVALID_FINDING_LEDGER");
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in ledger.Findings)
@@ -99,6 +100,83 @@ public static class FindingTracker
                 receipt.ReportHash is null || !ValidHash(receipt.ReportHash) ||
                 !receiptKeys.Add(receipt.Candidate + ":" + receipt.Iteration + ":" + receipt.Stage))
                 throw new AgentFailure("INVALID_FINDING_LEDGER");
+        }
+        ValidateHistory(ledger);
+    }
+
+    sealed record HistoryState(string Status, string Severity, string FirstCandidate, int FirstIteration,
+        string LastCandidate, int LastIteration, int UnresolvedIterations, string LastStage);
+
+    // A summary is not independent evidence. Reconstruct the gate-relevant fields from the
+    // append-only transitions so a damaged summary cannot downgrade or silently close a blocker.
+    // DEVELOP/FIX_CLAIMED deliberately preserves the last independently observed candidate;
+    // this also accepts the valid histories written by v0.2.0.
+    static void ValidateHistory(FindingLedger ledger)
+    {
+        static string Key(string hash, int iteration, string stage) => hash.ToLowerInvariant() + ":" + iteration + ":" + stage;
+        static void Invalid() => throw new AgentFailure("INVALID_FINDING_LEDGER");
+        var receiptKeys = new HashSet<string>(StringComparer.Ordinal);
+        var candidates = new Dictionary<int, string>();
+        var lastReceiptIteration = 0;
+        foreach (var receipt in ledger.Receipts ?? [])
+        {
+            var hash = receipt.Candidate.ToLowerInvariant();
+            if (receipt.Iteration < lastReceiptIteration ||
+                candidates.TryGetValue(receipt.Iteration, out var candidate) && candidate != hash ||
+                !receiptKeys.Add(Key(hash, receipt.Iteration, receipt.Stage))) Invalid();
+            if (receipt.Stage == "FINAL_REVIEW" && !receiptKeys.Contains(Key(hash, receipt.Iteration, "REVIEW"))) Invalid();
+            candidates[receipt.Iteration] = hash;
+            lastReceiptIteration = receipt.Iteration;
+        }
+        var states = new Dictionary<string, HistoryState>(StringComparer.Ordinal);
+        var lastHistoryIteration = 0;
+        foreach (var entry in ledger.History)
+        {
+            if (entry.Iteration < lastHistoryIteration) Invalid();
+            lastHistoryIteration = entry.Iteration;
+            var hash = entry.Candidate.ToLowerInvariant();
+            if (entry.Stage != "DEVELOP" && !receiptKeys.Contains(Key(hash, entry.Iteration, entry.Stage))) Invalid();
+            if (!states.TryGetValue(entry.Id, out var previous))
+            {
+                if (entry.FromStatus != "" || entry.ToStatus != Open || entry.Stage == "DEVELOP") Invalid();
+                states[entry.Id] = new(Open, entry.Severity, hash, entry.Iteration, hash, entry.Iteration, 1, entry.Stage);
+                continue;
+            }
+            if (entry.FromStatus != previous.Status || Rank(entry.Severity) > Rank(previous.Severity)) Invalid();
+            if (entry.Stage == "DEVELOP")
+            {
+                if (entry.Severity != previous.Severity) Invalid();
+                if (entry.ToStatus == FixClaimed && previous.Status == Open)
+                    states[entry.Id] = previous with { Status = FixClaimed };
+                else if (entry.ToStatus == Open && entry.Iteration > previous.LastIteration)
+                    states[entry.Id] = previous with
+                    {
+                        Status = Open, LastCandidate = hash, LastIteration = entry.Iteration,
+                        UnresolvedIterations = 1, LastStage = "DEVELOP"
+                    };
+                else Invalid();
+            }
+            else
+            {
+                if (entry.ToStatus is not (Open or VerifiedFixed) ||
+                    entry.ToStatus == VerifiedFixed && entry.Severity != previous.Severity) Invalid();
+                var count = entry.ToStatus == VerifiedFixed ? 0 :
+                    previous.Status == VerifiedFixed || previous.Severity == "P3" && entry.Severity != "P3" ? 1 :
+                    previous.UnresolvedIterations + (previous.LastIteration < entry.Iteration ? 1 : 0);
+                states[entry.Id] = previous with
+                {
+                    Status = entry.ToStatus, Severity = entry.Severity, LastCandidate = hash,
+                    LastIteration = entry.Iteration, UnresolvedIterations = count, LastStage = entry.Stage
+                };
+            }
+        }
+        foreach (var item in ledger.Findings)
+        {
+            if (!states.TryGetValue(item.Id, out var state) ||
+                item.Status != state.Status || item.Severity != state.Severity ||
+                item.FirstCandidate.ToLowerInvariant() != state.FirstCandidate || item.FirstIteration != state.FirstIteration ||
+                item.LastCandidate.ToLowerInvariant() != state.LastCandidate || item.LastIteration != state.LastIteration ||
+                item.UnresolvedIterations != state.UnresolvedIterations || item.LastStage != state.LastStage) Invalid();
         }
     }
 

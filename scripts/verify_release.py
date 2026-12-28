@@ -8,8 +8,34 @@ import re
 import subprocess
 import zipfile
 
+from package import PackageError, safe_name
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 METADATA = {"SOURCE_MANIFEST.sha256", "SOURCE_TREE.txt", "SOURCE_COMMIT.txt"}
+
+
+def ordinary_entries(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    """Delivery archives contain portable ordinary files, never links or aliases."""
+    entries: dict[str, zipfile.ZipInfo] = {}
+    paths: dict[str, tuple[str, bool]] = {}
+    for info in archive.infolist():
+        try:
+            name = safe_name(info.orig_filename)
+        except PackageError as error:
+            raise ValueError(str(error)) from error
+        if (name != info.filename or name in entries or info.is_dir() or info.create_system != 3 or
+                info.external_attr not in {0o100644 << 16, 0o100755 << 16}):
+            raise ValueError(f"Invalid ZIP file type or attributes: {name}")
+        parts = name.split("/")
+        for index in range(1, len(parts) + 1):
+            path = "/".join(parts[:index])
+            directory = index < len(parts)
+            key = path.casefold()
+            if key in paths and paths[key] != (path, directory):
+                raise ValueError(f"Conflicting ZIP paths: {name}")
+            paths[key] = (path, directory)
+        entries[name] = info
+    return entries
 
 
 def git(*arguments: str) -> bytes:
@@ -44,6 +70,7 @@ def verify(dist: pathlib.Path, commit: str, require_binary: bool = False,
             raise ValueError(f"Asset checksum mismatch: {name}")
 
     tracked: dict[str, str] = {}
+    modes: dict[str, int] = {}
     for record in git("ls-tree", "-rz", "--full-tree", commit).split(b"\0"):
         if not record:
             continue
@@ -54,12 +81,16 @@ def verify(dist: pathlib.Path, commit: str, require_binary: bool = False,
             raise ValueError("Only ordinary committed source files are supported")
         if path not in METADATA:
             tracked[path] = blob
+            modes[path] = int(mode, 8)
 
     source = dist / source_name
     with zipfile.ZipFile(source) as archive:
-        names = archive.namelist()
-        if len(names) != len(set(names)) or set(names) != set(tracked) | METADATA:
+        entries = ordinary_entries(archive)
+        if set(entries) != set(tracked) | METADATA:
             raise ValueError("Source ZIP file set differs from the commit")
+        for name, info in entries.items():
+            if info.external_attr >> 16 != modes.get(name, 0o100644):
+                raise ValueError(f"Source ZIP file mode differs from the commit: {name}")
         if archive.testzip() is not None:
             raise ValueError("Source ZIP CRC verification failed")
         if archive.read("SOURCE_COMMIT.txt").decode("ascii").strip() != commit:
@@ -79,10 +110,14 @@ def verify(dist: pathlib.Path, commit: str, require_binary: bool = False,
         raise ValueError("Windows and Linux generated different source ZIP bytes")
     if require_binary:
         with zipfile.ZipFile(dist / binary_name) as archive:
-            names = archive.namelist()
+            entries = ordinary_entries(archive)
             required = {"DevDX.exe", "LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"}
-            if len(names) != len(set(names)) or not required.issubset(names) or archive.testzip() is not None:
+            documents = (required - {"DevDX.exe"}) | {name for name in tracked if name in {"CHANGELOG.md", "AGENTS.md"} or name.startswith("docs/")}
+            if not required.issubset(entries) or not documents.issubset(entries) or archive.testzip() is not None:
                 raise ValueError("Windows binary ZIP verification failed")
+            for name in documents:
+                if name not in tracked or archive.read(name) != git("cat-file", "blob", tracked[name]):
+                    raise ValueError(f"Windows distribution document differs from the commit: {name}")
     print(f"PASS: v{version}, exact Git blobs for {len(tracked)} source files, commit {commit}")
     return version
 

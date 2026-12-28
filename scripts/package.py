@@ -247,7 +247,7 @@ def build_packages(root: pathlib.Path, binary: pathlib.Path | None = None) -> li
             documents = {"LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"}
             if not documents.issubset(files):
                 raise PackageError("Required binary distribution documents are missing from source")
-            documents.update(name for name in files if name == "CHANGELOG.md" or name.startswith("docs/"))
+            documents.update(name for name in files if name in {"CHANGELOG.md", "AGENTS.md"} or name.startswith("docs/"))
             for name in sorted(documents):
                 if name in binary_files and binary_files[name] != files[name]:
                     raise PackageError(f"Binary publish folder contains a conflicting document: {name}")

@@ -8,6 +8,9 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
+
+import verify_release
 
 spec = importlib.util.spec_from_file_location("devdx_package", pathlib.Path(__file__).with_name("package.py"))
 package = importlib.util.module_from_spec(spec)
@@ -27,7 +30,7 @@ class PackagingRegression(unittest.TestCase):
         self.write(".gitignore", "dist/\npublish/\n__pycache__/\n/SOURCE_MANIFEST.sha256\n/SOURCE_TREE.txt\n/SOURCE_COMMIT.txt\n")
         self.write("VERSION", "0.1.23\n")
         self.write("app.txt", "line one\nline two\n")
-        for name in ("LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"):
+        for name in ("LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md", "AGENTS.md"):
             self.write(name, "Document " + name + "\n")
         self.commit()
 
@@ -54,6 +57,23 @@ class PackagingRegression(unittest.TestCase):
         with zipfile.ZipFile(output) as archive:
             archive.extractall(directory)
         return directory
+
+    def verify(self, require_binary=False):
+        with patch.object(verify_release, "ROOT", self.root), contextlib.redirect_stdout(io.StringIO()):
+            return verify_release.verify(self.root / "dist", self.git("rev-parse", "HEAD").decode().strip(), require_binary)
+
+    def rewrite(self, path, edit):
+        with zipfile.ZipFile(path) as archive:
+            entries = [(entry, archive.read(entry)) for entry in archive.infolist()]
+        with zipfile.ZipFile(path, "w") as archive:
+            for entry, data in edit(entries):
+                archive.writestr(entry, data)
+        # Repair the outer digest deliberately: the inner provenance gate must
+        # still reject changed metadata/content even with consistent checksums.
+        sums = path.parent / "SHA256SUMS.txt"
+        lines = sums.read_text(encoding="ascii").splitlines()
+        sums.write_text("".join(package.digest(path.read_bytes()) + "  " + path.name + "\n"
+                               if line.split("  ", 1)[1] == path.name else line + "\n" for line in lines), encoding="ascii")
 
     def test_exact_blobs_with_autocrlf_and_export_substitution(self):
         self.git("config", "core.autocrlf", "true")
@@ -145,7 +165,7 @@ class PackagingRegression(unittest.TestCase):
         self.assertEqual([p.name for p in outputs], ["DevDX_v0.1.23_COMPLETE_SOURCE.zip", "DevDX_v0.1.23_Windows_x64.zip", "SHA256SUMS.txt"])
         with zipfile.ZipFile(outputs[1]) as archive:
             self.assertTrue(all(info.compress_type == zipfile.ZIP_DEFLATED for info in archive.infolist()))
-            for name in ("LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"):
+            for name in ("LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md", "AGENTS.md"):
                 self.assertEqual(archive.read(name), self.git("show", "HEAD:" + name))
         for line in outputs[2].read_text().splitlines():
             expected, name = line.split("  ", 1)
@@ -171,6 +191,85 @@ class PackagingRegression(unittest.TestCase):
         with zipfile.ZipFile(output) as archive:
             self.assertNotIn("src/App/bin/Release/App.dll", archive.namelist())
             self.assertIn("src/App/App.csproj", archive.namelist())
+
+    def test_release_verifier_rejects_source_link_metadata(self):
+        source = self.build()[0]
+        self.assertEqual(self.verify(), "0.1.23")
+        def edit(entries):
+            for entry, data in entries:
+                if entry.filename == "app.txt":
+                    entry.external_attr = 0o120777 << 16
+                yield entry, data
+        self.rewrite(source, edit)
+        with self.assertRaisesRegex(ValueError, "file type or attributes"):
+            self.verify()
+
+    def test_release_verifier_checks_git_executable_mode(self):
+        self.git("update-index", "--chmod=+x", "app.txt")
+        self.git("commit", "-qm", "executable fixture")
+        self.git("config", "core.filemode", "false")
+        source = self.build()[0]
+        self.assertEqual(self.verify(), "0.1.23")
+        def edit(entries):
+            for entry, data in entries:
+                if entry.filename == "app.txt":
+                    entry.external_attr = 0o100644 << 16
+                yield entry, data
+        self.rewrite(source, edit)
+        with self.assertRaisesRegex(ValueError, "mode differs from the commit"):
+            self.verify()
+
+    def test_release_verifier_rejects_nul_truncated_raw_zip_names(self):
+        source = self.build()[0]
+        def edit(entries):
+            for entry, data in entries:
+                if entry.filename == "app.txt":
+                    entry = package.zip_entry("app.txtXhidden", compression=zipfile.ZIP_STORED)
+                yield entry, data
+        self.rewrite(source, edit)
+        raw = source.read_bytes()
+        self.assertEqual(raw.count(b"app.txtXhidden"), 2)  # Local and central headers.
+        source.write_bytes(raw.replace(b"app.txtXhidden", b"app.txt\x00hidden"))
+        sums = source.parent / "SHA256SUMS.txt"
+        sums.write_text(package.digest(source.read_bytes()) + "  " + source.name + "\n", encoding="ascii")
+        with zipfile.ZipFile(source) as archive:
+            self.assertEqual(archive.getinfo("app.txt").orig_filename, "app.txt\x00hidden")
+            self.assertEqual(archive.read("app.txt"), self.git("show", "HEAD:app.txt"))
+        with self.assertRaisesRegex(ValueError, "Unsafe source path"):
+            self.verify()
+
+    def test_release_verifier_rejects_missing_or_changed_binary_docs(self):
+        binary = self.root / "publish"
+        binary.mkdir()
+        (binary / "DevDX.exe").write_bytes(b"test executable fixture")
+        self.write("docs/current.md", "Current distribution instructions\n")
+        self.commit()
+        for document, missing in (("LICENSE", False), ("README.en.md", False), ("AGENTS.md", True), ("docs/current.md", True)):
+            with self.subTest(document=document, missing=missing):
+                output = self.build(binary=binary)[1]
+                self.assertEqual(self.verify(True), "0.1.23")
+                def edit(entries):
+                    for entry, data in entries:
+                        if entry.filename == document:
+                            if missing:
+                                continue
+                            data = b"stale or modified document"
+                        yield entry, data
+                self.rewrite(output, edit)
+                with self.assertRaises(ValueError):
+                    self.verify(True)
+
+    def test_release_verifier_rejects_binary_links_and_path_aliases(self):
+        binary = self.root / "publish"
+        binary.mkdir()
+        (binary / "DevDX.exe").write_bytes(b"test executable fixture")
+        for name, mode in (("../outside", 0o100644), ("license", 0o100644),
+                           ("LICENSE/child.txt", 0o100644), ("link", 0o120777)):
+            with self.subTest(name=name, mode=mode):
+                output = self.build(binary=binary)[1]
+                self.rewrite(output, lambda entries: [*entries, (package.zip_entry(name, mode), b"fixture")])
+                with self.assertRaises((ValueError, package.PackageError)):
+                    self.verify(True)
 
 
 if __name__ == "__main__":

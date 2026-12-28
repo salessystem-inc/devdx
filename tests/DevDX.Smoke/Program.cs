@@ -1,5 +1,6 @@
 using DevDX.Core;
 using System.IO.Compression;
+if (await EngineProbeRegression.TryRunFixture(args)) return;
 if (await ProviderRegression.TryRunFixture(args)) return;
 if (await RecoveryRegression.TryRunFixture(args)) return;
 static void Assert(bool x,string m){if(!x)throw new Exception(m);}
@@ -32,6 +33,8 @@ try
     FindingRegression.Run();
     await RecoveryRegression.Run(root);
     await RecoveryBoundaryRegression.Run(root);
+    await ProtectedModeRegression.Run(root);
+    await EngineProbeRegression.Run(root);
     await EngineRegression.Run();
     await ProviderRegression.Run(root);
     await RealBuildRegression.Run(root);

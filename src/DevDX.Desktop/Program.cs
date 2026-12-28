@@ -295,7 +295,15 @@ public sealed class MainWindow:Window
         string id;
         try
         {
-            if(mode!=RunMode.New){if(jobs.SelectedIndex<0||jobs.SelectedIndex>=rows.Length)return;id=rows[jobs.SelectedIndex].Id;Preflight(store.Config(id));}
+            if(mode!=RunMode.New)
+            {
+                if(jobs.SelectedIndex<0||jobs.SelectedIndex>=rows.Length)return;
+                id=rows[jobs.SelectedIndex].Id;
+                // Resume may only need a reviewer, or no external process at all. The engine
+                // validates the saved phase and probes each CLI before its next actual use.
+                if(mode==RunMode.Resume)JobStore.Validate(store.Config(id));
+                else Preflight(store.Config(id));
+            }
             else
             {
                 var c=new JobConfig(name.Text??"",source.Text??"",version.Text??"",prompt.Text??"",agy.Text??"",codex.Text??"",test.Text??"",JsonSerializer.Deserialize<string[]>(testArgs.Text??"[]")??[],int.Parse(loops.Text??""),int.Parse(timeout.Text??""),agyModel.Text??"",codexModel.Text??"",

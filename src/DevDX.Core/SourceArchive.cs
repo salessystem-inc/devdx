@@ -1,6 +1,9 @@
 using System.IO.Compression;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace DevDX.Core;
 
@@ -14,6 +17,44 @@ public static class SourceArchive
     static readonly HashSet<string> Templates = new(StringComparer.OrdinalIgnoreCase)
         { ".env.example", ".env.sample", ".env.template" };
     static readonly uint[] CrcTable = CreateCrcTable();
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    static extern int OpenNonBlocking([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    // Opening an attacker-created FIFO through File.OpenRead can block before a cancellation
+    // token can be observed. Unix nonblocking/no-follow opens reject that file before reading.
+    // The constants below are the public open(2) flags; no native stat struct layout is used.
+    internal static FileStream OpenSourceRead(string path, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        Plain(path);
+        FileStream input;
+        if (OperatingSystem.IsWindows()) input = File.OpenRead(path);
+        else
+        {
+            var flags = OperatingSystem.IsLinux() ? 0x800 | 0x20000 | 0x80000 // NONBLOCK | NOFOLLOW | CLOEXEC
+                : OperatingSystem.IsMacOS() ? 0x4 | 0x100 | 0x1000000
+                : throw new PlatformNotSupportedException("Source reads require Windows, Linux or macOS");
+            int descriptor;
+            while ((descriptor = OpenNonBlocking(path, flags)) < 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                token.ThrowIfCancellationRequested();
+                if (error == 4) continue; // EINTR
+                throw new IOException("Cannot open source file", new Win32Exception(error));
+            }
+            var handle = new SafeFileHandle((IntPtr)descriptor, ownsHandle: true);
+            try { input = new FileStream(handle, FileAccess.Read); }
+            catch { handle.Dispose(); throw; }
+        }
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            if (!input.CanSeek || (File.GetAttributes(path) & FileAttributes.Directory) != 0)
+                throw new InvalidDataException("Only seekable source files are supported");
+            return input;
+        }
+        catch { input.Dispose(); throw; }
+    }
     static uint[] CreateCrcTable()
     {
         var table = new uint[256];
@@ -95,16 +136,24 @@ public static class SourceArchive
     public static string Hash(string path, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        Plain(path);
-        using var input = File.OpenRead(path);
+        using var input = OpenSourceRead(path, token);
+        var expectedLength = input.Length;
+        // ZIP local/central headers repeat up to 100,000 paths. The 500-character
+        // path limit can use multiple UTF-8 bytes per character, so allow 512 MiB
+        // for header/path metadata in addition to the unchanged 2 GiB payload cap.
+        if (expectedLength > MaxBytes + 512L * 1024 * 1024) throw new InvalidDataException("Source file size limit exceeded");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[65536];
+        long length = 0;
         int count;
         while ((count = input.Read(buffer)) > 0)
         {
             token.ThrowIfCancellationRequested();
+            length = checked(length + count);
+            if (length > expectedLength) throw new InvalidDataException("Source size changed during hashing");
             hash.AppendData(buffer, 0, count);
         }
+        if (length != expectedLength) throw new InvalidDataException("Source size changed during hashing");
         token.ThrowIfCancellationRequested();
         return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
@@ -190,9 +239,9 @@ public static class SourceArchive
             var to = Path.Combine(destination, relative);
             Directory.CreateDirectory(Path.GetDirectoryName(to)!);
             Plain(from);
-            using (var input = File.OpenRead(from))
+            using (var input = OpenSourceRead(from, token))
             using (var output = new FileStream(to, FileMode.CreateNew))
-                CopyBytes(input, output, token);
+                CopyBytes(input, output, token, input.Length);
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(to, File.GetUnixFileMode(from) & (UnixFileMode)0x1FF);
         }
         if (!Equal(manifest, Manifest(destination, token)) || !Equal(manifest, Manifest(source, token)))
@@ -231,7 +280,8 @@ public static class SourceArchive
         token.ThrowIfCancellationRequested();
         if (Directory.Exists(destination) && Directory.EnumerateFileSystemEntries(destination).Any())
             throw new IOException("Extraction target must be empty");
-        using var archive = ZipFile.OpenRead(zip);
+        using var zipInput = OpenSourceRead(zip, token);
+        using var archive = new ZipArchive(zipInput, ZipArchiveMode.Read);
         if (archive.Entries.Count > MaxEntries) throw new InvalidDataException("Too many entries");
         var buildRoots = DotNetBuildRoots(archive.Entries.Where(entry => !entry.FullName.EndsWith('/')).Select(entry => entry.FullName));
         var names = new Dictionary<string, (string Name, bool File, bool Explicit)>(StringComparer.OrdinalIgnoreCase);
@@ -314,9 +364,9 @@ public static class SourceArchive
                     Plain(path);
                     var entry = archive.CreateEntry(relative, CompressionLevel.Optimal);
                     if (!OperatingSystem.IsWindows()) entry.ExternalAttributes = (((int)File.GetUnixFileMode(path) & 0x1FF) | 0x8000) << 16;
-                    using var input = File.OpenRead(path);
+                    using var input = OpenSourceRead(path, token);
                     using var output = entry.Open();
-                    CopyBytes(input, output, token);
+                    CopyBytes(input, output, token, input.Length);
                 }
             Extract(temporary, check, token);
             if (!Equal(expected, Manifest(check, token)) || !Equal(expected, Manifest(source, token)))

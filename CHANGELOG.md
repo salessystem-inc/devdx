@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 — Auto-Loop maintenance / 復旧・整合性修正 (2026-12-28)
+
+- 指摘一覧の重要度・状態・候補・継続回数を履歴から再構成して照合し、一覧だけの重要度変更や解決化、履歴・受領記録の欠落・逆順を拒否します。有効な v0.2.0 の履歴と基準版再試行を保持します。
+- 保存済み工程に必要な CLI だけを再開時に確認。完了済み開発・テストの実行ファイルがなくても、残るレビュー・判定へ進めます。修正へ戻る場合は全 CLI を再確認し、ログイン確認時の利用枠エラーは認証エラーと区別します。
+- 開発後の保護対象に Unix の実行属性照合を追加。元の基準版と前候補のテスト・CI・ルート AGENTS.md / LICENSE を照合し、前ループで追加されたテストも保護します。
+- Unix のソース読込を非ブロッキング・リンク非追跡で開き、FIFO により取込・ハッシュ計算が待ち続ける問題を修正。実 FIFO を使用する回帰検証を追加しました。
+- テスト・レビュー前後で元のディレクトリとルートの権限も照合。元ファイルが同じでもフォルダの権限を変更した場合は拒否します。
+- 配布ソース ZIP のファイル型・モードを Git と照合。Windows ZIP の危険パス・リンク・大小文字衝突を拒否し、同梱のライセンス・日英文書をコミット済みの内容と比較します。
+- 上記の回帰テストと工程別 CLI 再開テストを追加。日本語メイン README、英語版、日英コントリビューションガイド、既存 CI / 公開ゲートを維持します。
+
+English: validate finding summaries against transition history and review receipts; probe only unfinished-stage CLIs on resume, recheck all providers on repair re-entry and preserve quota classification; protect Unix executable modes in baseline/prior-candidate tests and policy files; reject Unix FIFO reads without blocking; verify original directory/root permissions; verify source ZIP types/modes and safe Windows archive paths plus exact bundled documentation. This remains a prerelease; authenticated paid-AI calls, physical Windows GUI operation and macOS runtime behavior were not verified.
+
+
 ## 0.2.0 — Auto-Loop / 自動反復と復旧 (2026-12-28)
 
 - P0〜P3の指摘に永続IDを付与し、根拠・候補ハッシュ・状態・履歴を保存。開発完了やレビューからの省略では解決せず、独立レビューの明示的な解決根拠を要求します。

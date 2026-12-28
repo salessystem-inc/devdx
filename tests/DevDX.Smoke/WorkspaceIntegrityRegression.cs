@@ -34,6 +34,7 @@ static class WorkspaceIntegrityRegression
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(script, (UnixFileMode)0x1A4);
         var snapshot = WorkspaceIntegrity.Capture(work);
         Check(snapshot.Manifest.Count == 2 && snapshot.Permissions.Count == 2, "All payload files captured with permissions");
+        Check(snapshot.DirectoryPermissions.Count == 3 && snapshot.DirectoryPermissions.ContainsKey(""), "Root and original directories captured with permissions");
         Check(WorkspaceIntegrity.Unchanged(work, snapshot, false), "Unchanged review workspace accepted");
         Check(WorkspaceIntegrity.Unchanged(work, snapshot, true), "Unchanged test workspace accepted");
 
@@ -73,9 +74,45 @@ static class WorkspaceIntegrityRegression
                 Check(!WorkspaceIntegrity.Unchanged(work, snapshot, false), "Review read-only attribute mutation rejected");
             }
             finally { File.SetAttributes(script, original); }
+            foreach (var directory in new[] { work, Path.Combine(work, "src"), Path.Combine(work, "empty") })
+            {
+                var attributes = File.GetAttributes(directory);
+                try
+                {
+                    File.SetAttributes(directory, attributes ^ FileAttributes.ReadOnly);
+                    Check(!WorkspaceIntegrity.Unchanged(work, snapshot, true), "Test directory/root read-only attribute mutation rejected");
+                    Check(!WorkspaceIntegrity.Unchanged(work, snapshot, false), "Review directory/root read-only attribute mutation rejected");
+                }
+                finally { File.SetAttributes(directory, attributes); }
+            }
         }
         else
         {
+            foreach (var directory in new[] { work, Path.Combine(work, "src"), Path.Combine(work, "empty") })
+            {
+                var mode = File.GetUnixFileMode(directory);
+                try
+                {
+                    File.SetUnixFileMode(directory, mode ^ UnixFileMode.GroupWrite);
+                    Check(!WorkspaceIntegrity.Unchanged(work, snapshot, true), "Test directory/root Unix permission mutation rejected");
+                    Check(!WorkspaceIntegrity.Unchanged(work, snapshot, false), "Review directory/root Unix permission mutation rejected");
+                }
+                finally { File.SetUnixFileMode(directory, mode); }
+            }
+            foreach (var path in new[] { script, work, Path.Combine(work, "src"), Path.Combine(work, "empty") })
+            {
+                var originalMode = File.GetUnixFileMode(path);
+                foreach (var specialMode in new[] { UnixFileMode.SetUser, UnixFileMode.SetGroup, UnixFileMode.StickyBit })
+                {
+                    try
+                    {
+                        File.SetUnixFileMode(path, originalMode ^ specialMode);
+                        Check(!WorkspaceIntegrity.Unchanged(work, snapshot, true), "Test setuid/setgid/sticky permission mutation rejected");
+                        Check(!WorkspaceIntegrity.Unchanged(work, snapshot, false), "Review setuid/setgid/sticky permission mutation rejected");
+                    }
+                    finally { File.SetUnixFileMode(path, originalMode); }
+                }
+            }
             File.SetUnixFileMode(script, (UnixFileMode)0x1ED);
             Check(!WorkspaceIntegrity.Unchanged(work, snapshot, true), "Test executable-bit mutation rejected");
             Check(!WorkspaceIntegrity.Unchanged(work, snapshot, false), "Review executable-bit mutation rejected");
@@ -108,6 +145,6 @@ static class WorkspaceIntegrityRegression
         using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
         Cancel(() => WorkspaceIntegrity.Capture(work, cancellation.Token));
         Cancel(() => WorkspaceIntegrity.Unchanged(work, snapshot, true, cancellation.Token));
-        Console.WriteLine("PASS: workspace source/content/permission integrity, Unix execute and Windows read-only attributes, test-output allowance, exact read-only review inventory, symlink/path replacements and cancellation");
+        Console.WriteLine("PASS: workspace source/content/file/directory/root permission integrity, Unix execute and Windows read-only attributes, test-output allowance, exact read-only review inventory, symlink/path replacements and cancellation");
     }
 }

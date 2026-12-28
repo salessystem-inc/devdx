@@ -38,7 +38,13 @@ internal static class ProviderRegression
         Console.InputEncoding = Utf8; Console.OutputEncoding = Utf8;
         if (args[0] == "login")
         {
-            File.AppendAllText("probe-called.txt", "probe\n"); Console.WriteLine("Logged in using ChatGPT"); return true;
+            var provider = args.Contains("--status") ? "developer" : "reviewer";
+            File.AppendAllText("probe-called.txt", provider + "\n");
+            if (File.Exists("fixture-" + provider + "-quota"))
+            { Console.Error.WriteLine("429 rate limit"); Environment.ExitCode = 1; return true; }
+            if (File.Exists("fixture-" + provider + "-auth"))
+            { Console.Error.WriteLine("login required"); Environment.ExitCode = 1; return true; }
+            Console.WriteLine("Logged in using ChatGPT"); return true;
         }
         if (args.Contains("--input-format"))
         {
@@ -93,6 +99,29 @@ internal static class ProviderRegression
         File.Delete(Path.Combine(work,"probe-called.txt"));
         await Failure(() => new CliAgents(cfg with { TestExe = Path.Combine(work,"missing.exe") }).Probe(work,CancellationToken.None), "EXECUTABLE_REQUIRED");
         Assert(!File.Exists(Path.Combine(work,"probe-called.txt")), "Invalid test exe rejected before provider calls");
+        var reviewOnly = new CliAgents(cfg with { Agy = Path.Combine(work,"missing-developer.exe"), TestExe = Path.Combine(work,"missing-test.exe") });
+        await reviewOnly.Probe(work,CancellationToken.None,requireDeveloper:false,requireTest:false);
+        Assert(File.ReadAllLines(Path.Combine(work,"probe-called.txt")).SequenceEqual(new[]{"reviewer"}), "Review recovery probes only its remaining provider");
+        File.Delete(Path.Combine(work,"probe-called.txt"));
+        await Failure(() => reviewOnly.Probe(work,CancellationToken.None), "EXECUTABLE_REQUIRED");
+        Assert(!File.Exists(Path.Combine(work,"probe-called.txt")), "A subsequent development phase still requires all executables");
+        await agents.Probe(work,CancellationToken.None,requireDeveloper:false,requireReviewer:false,requireTest:false);
+        Assert(!File.Exists(Path.Combine(work,"probe-called.txt")), "Decision-only recovery makes no provider calls");
+        foreach (var provider in new[]{"developer","reviewer"})
+        {
+            var quotaFlag=Path.Combine(work,"fixture-"+provider+"-quota");
+            File.WriteAllText(quotaFlag,"fixture");
+            try { await Failure(() => agents.Probe(work,CancellationToken.None), "PAUSED_QUOTA"); }
+            finally { File.Delete(quotaFlag); }
+        }
+        var authFlag=Path.Combine(work,"fixture-developer-auth");
+        File.WriteAllText(authFlag,"fixture");
+        try
+        {
+            await Failure(() => agents.Probe(work,CancellationToken.None), "PAUSED_AUTH");
+            await agents.Probe(work,CancellationToken.None,requireDeveloper:false,requireTest:false);
+        }
+        finally { File.Delete(authFlag); File.Delete(Path.Combine(work,"probe-called.txt")); }
         var prompt = string.Concat(Enumerable.Repeat("日本語・長い指示🙂 ",4500));
         Assert(prompt.Length > 32767, "Prompt exceeds Windows argv limit");
         await agents.Develop(work,prompt,CancellationToken.None);
