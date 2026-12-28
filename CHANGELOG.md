@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 — GitHub project integration / 開発対象 GitHub 連携 (2026-12-28)
+
+- プロジェクトごとに GitHub リポジトリ・基準ブランチ・ワークフロー・必須ジョブ・push / workflow_dispatch・待機上限を設定。公式 gh CLI を使い、認証トークンはジョブへ保存しません。ローカルのみのジョブも維持します。
+- 基準ソースを GitHub の全ファイル・内容・モードと照合し、候補コミットを固定。候補ごとの専用ブランチ・PR と、コミットに対応する完全ソース ZIP を作成します。
+- CI のリポジトリ・head SHA・ブランチ・ワークフロー・イベント・run 試行・必須ジョブを照合。未検出・skip・neutral・中断・未完了を合格にせず、失敗のジョブ・ステップ結果を修正ループへ戻します。
+- ブランチ・PR・CI 操作を永続化して復旧時にリモートと照合。結果未確定の workflow_dispatch を確認せず再送しません。
+- GitHub 設定と候補・PR・CI 証跡を日英 UI へ追加。日英 README、コントリビューション、実装仕様を更新します。DB はスキーマ 3 とし、既存の有効なジョブ・チェックポイントを保持します。
+- GitHub 連携は既存の通常 Git blob リポジトリが対象です。LFS・submodule・symlink・空リポジトリの初期化・PR 自動マージ・開発対象の公開／デプロイは対象外です。Windows の Unix 実行属性保持の制約を明記します。
+
+English: optional per-project official-gh configuration; full baseline and candidate-commit matching; dedicated immutable candidate branches/PRs and commit-bound ZIPs; exact repository/SHA/workflow/event/run-attempt/required-job CI gates; failed CI repair feedback; durable external-operation reconciliation without blind dispatch replay; bilingual settings/evidence and docs; schema 3 preserving valid existing jobs. Development-project merging/publication/deployment and unsupported Git object types remain outside this prerelease.
+
 ## 0.2.1 — Auto-Loop maintenance / 復旧・整合性修正 (2026-12-28)
 
 - 指摘一覧の重要度・状態・候補・継続回数を履歴から再構成して照合し、一覧だけの重要度変更や解決化、履歴・受領記録の欠落・逆順を拒否します。有効な v0.2.0 の履歴と基準版再試行を保持します。

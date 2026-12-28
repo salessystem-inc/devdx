@@ -15,7 +15,9 @@ public sealed record RunCheckpoint(
     string InputZip, string InputSha256, FrozenSource? Frozen,
     bool? TestPassed, string TestEvidence, Review? Review, Review? FinalReview,
     FindingLedger Ledger, string Feedback, string LastFingerprint, int Repeats,
-    int OperationSequence = 0, string InFlight = "", int DecisionIteration = 0);
+    int OperationSequence = 0, string InFlight = "", int DecisionIteration = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GitHubCandidate? GitHub = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GitHubCiEvidence? GitHubCi = null);
 
 public sealed record RecoveryInfo(bool CanResume, string Phase, string Detail);
 public sealed record JobEvent(long Sequence, string Status, string Detail, string Time);
@@ -58,7 +60,7 @@ public sealed partial class JobStore
     static readonly HashSet<string> ActiveStatuses = new(StringComparer.Ordinal)
     {
         "IMPORT", "PROBE", "DEVELOP", "PACKAGE", "LOCAL_VERIFY", "REVIEW", "FINAL_REVIEW",
-        "FIX_REQUIRED", "RECOVERING", "DECIDE"
+        "FIX_REQUIRED", "RECOVERING", "DECIDE", "GITHUB_BASELINE", "GITHUB_PREPARE", "GITHUB_CI", "GITHUB_FINAL_VERIFY"
     };
     static readonly HashSet<string> TerminalStatuses = new(StringComparer.Ordinal)
     {
@@ -91,8 +93,8 @@ public sealed partial class JobStore
         static bool Hash(string? hash) => hash is not null && Regex.IsMatch(hash, @"\A[0-9a-f]{64}\z");
         if (cp.SchemaVersion != 1 || cp.JobId != id || cp.Attempt < 1 || cp.Iteration < 1 || cp.TotalIteration < cp.Iteration ||
             cp.Iteration > 20 || !Hash(cp.ConfigHash) || !Hash(cp.BaselineSha256) || !Hash(cp.InputSha256) ||
-            cp.Phase is not ("DEVELOP" or "LOCAL_VERIFY" or "REVIEW" or "FINAL_REVIEW" or "DECIDE" or "COMPLETE") ||
-            cp.InFlight is not ("" or "DEVELOP" or "LOCAL_VERIFY" or "REVIEW" or "FINAL_REVIEW") ||
+            cp.Phase is not ("DEVELOP" or "LOCAL_VERIFY" or "GITHUB_CI" or "REVIEW" or "FINAL_REVIEW" or "DECIDE" or "GITHUB_FINAL_VERIFY" or "COMPLETE") ||
+            cp.InFlight is not ("" or "DEVELOP" or "GITHUB_PREPARE" or "LOCAL_VERIFY" or "GITHUB_CI" or "REVIEW" or "FINAL_REVIEW" or "GITHUB_FINAL_VERIFY") ||
             cp.OperationSequence < 0 || cp.Repeats < 0 || cp.DecisionIteration < 0 || cp.DecisionIteration > cp.TotalIteration || cp.Feedback is null || cp.Feedback.Length > 120000 ||
             cp.TestEvidence is null || cp.TestEvidence.Length > 24000 || cp.LastFingerprint is null)
             throw new AgentFailure("INVALID_CHECKPOINT");
@@ -102,11 +104,20 @@ public sealed partial class JobStore
             (!ValidCandidatePath(frozen.RelativeZip, cp.Attempt) || !Hash(frozen.ZipSha256) || !Hash(frozen.SourceSha256) ||
              string.IsNullOrWhiteSpace(frozen.Version))) throw new AgentFailure("INVALID_CHECKPOINT");
         if (cp.Phase != "DEVELOP" && cp.Frozen is null) throw new AgentFailure("INVALID_CHECKPOINT");
-        if (cp.Phase is "REVIEW" or "FINAL_REVIEW" or "DECIDE" or "COMPLETE" && cp.TestPassed is null)
+        if (cp.Phase is "GITHUB_CI" or "REVIEW" or "FINAL_REVIEW" or "DECIDE" or "GITHUB_FINAL_VERIFY" or "COMPLETE" && cp.TestPassed is null)
             throw new AgentFailure("INVALID_CHECKPOINT");
-        if (cp.Phase is "FINAL_REVIEW" or "DECIDE" or "COMPLETE" && cp.Review is null)
+        if (cp.Phase is "FINAL_REVIEW" or "DECIDE" or "GITHUB_FINAL_VERIFY" or "COMPLETE" && cp.Review is null)
             throw new AgentFailure("INVALID_CHECKPOINT");
-        if (cp.Phase == "COMPLETE" && cp.FinalReview is null) throw new AgentFailure("INVALID_CHECKPOINT");
+        if (cp.Phase is "COMPLETE" or "GITHUB_FINAL_VERIFY" && cp.FinalReview is null) throw new AgentFailure("INVALID_CHECKPOINT");
+        if (cp.GitHub is not null)
+        {
+            GitHubValidation.ValidateCandidate(cp.GitHub);
+            if (cp.GitHub.JobId != cp.JobId || cp.GitHub.Attempt != cp.Attempt || cp.GitHub.Iteration != cp.Iteration ||
+                cp.Frozen is null || cp.GitHub.SourceSha256 != cp.Frozen.SourceSha256)
+                throw new AgentFailure("INVALID_CHECKPOINT_GITHUB");
+        }
+        if ((cp.Phase is "GITHUB_CI" or "GITHUB_FINAL_VERIFY" || cp.GitHubCi is not null) && cp.GitHub is null)
+            throw new AgentFailure("INVALID_CHECKPOINT_GITHUB");
         FindingTracker.Validate(cp.Ledger);
         if (cp.Review is not null) FindingTracker.ValidateReview(cp.Review);
         if (cp.FinalReview is not null) FindingTracker.ValidateReview(cp.FinalReview);

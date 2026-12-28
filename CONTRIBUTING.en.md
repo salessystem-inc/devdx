@@ -13,7 +13,7 @@ Bug reports, feature proposals, Japanese/English documentation, tests and pull r
 - Python 3.11 or later for packaging/release script tests; CI uses Python 3.12
 - Windows 11 x64 is the desktop distribution target. Core and packaging CI runs on Windows and Ubuntu.
 
-Automated tests use fake agents and dedicated test subprocesses. They do not require Antigravity/Codex accounts or paid AI access. Use a dedicated environment and explicitly authorized authentication for live CLI testing.
+Automated tests use fake agents, fake GitHub responses and dedicated test subprocesses. They need neither paid Antigravity/Codex accounts nor write access to a live GitHub repository. Use dedicated environments and explicitly authorized repositories/authentication for live CLI and GitHub testing.
 
 ## Local build and tests
 

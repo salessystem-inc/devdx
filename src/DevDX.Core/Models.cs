@@ -1,14 +1,18 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 
 namespace DevDX.Core;
 
-public sealed record JobConfig(string Name, string Source, string Version, string Prompt, string Agy, string Codex, string TestExe, string[] TestArgs, int MaxLoops, int TimeoutMinutes, string AgyModel = "", string CodexModel = "", string PackageTemplate = "standard", string[]? RequiredFiles = null, int StagnationLimit = 3);
+public sealed record JobConfig(string Name, string Source, string Version, string Prompt, string Agy, string Codex, string TestExe, string[] TestArgs, int MaxLoops, int TimeoutMinutes, string AgyModel = "", string CodexModel = "", string PackageTemplate = "standard", string[]? RequiredFiles = null, int StagnationLimit = 3,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GitHubOptions? GitHub = null);
 public sealed record Finding(string Severity, string Title, string Path, string Evidence, string Id = "");
 public sealed record Review(bool Complete, Finding[] Findings, FindingResolution[]? Resolved = null);
 public sealed record JobRow(string Id, string Name, string Status, int Attempt, string Detail, string Updated);
-public sealed record Candidate(string Version, string Zip, string Sha256, bool TestPassed, Review? Review, Review? FinalReview, string SourceSha256 = "", FindingLedger? Findings = null, string TestEvidence = "", int SchemaVersion = 2);
+public sealed record Candidate(string Version, string Zip, string Sha256, bool TestPassed, Review? Review, Review? FinalReview, string SourceSha256 = "", FindingLedger? Findings = null, string TestEvidence = "", int SchemaVersion = 2,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GitHubCandidate? GitHub = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GitHubCiEvidence? GitHubCi = null);
 
 public sealed partial class JobStore
 {
@@ -20,13 +24,13 @@ public sealed partial class JobStore
         db = new SqliteConnectionStringBuilder { DataSource = Path.Combine(Root, "devdx.db"), Pooling = false }.ToString();
         using var c = Open(); using var q = c.CreateCommand();
         q.CommandText = "PRAGMA user_version";
-        if (Convert.ToInt32(q.ExecuteScalar()) > 2) throw new InvalidDataException("This data directory was created by a newer DevDX version");
+        if (Convert.ToInt32(q.ExecuteScalar()) > 3) throw new InvalidDataException("This data directory was created by a newer DevDX version");
         q.CommandText = """
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL, updated TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, time TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY, document TEXT NOT NULL, updated TEXT NOT NULL);
-            PRAGMA user_version=2;
+            PRAGMA user_version=3;
             """;
         q.ExecuteNonQuery();
     }
@@ -73,6 +77,7 @@ public sealed partial class JobStore
             if(model is null||model.Length>200||model.Any(char.IsControl))throw new ArgumentException("Invalid model name");
         if(c.MaxLoops is <1 or >20 || c.TimeoutMinutes is <1 or >120) throw new ArgumentException("Invalid loop or timeout");
         if(c.StagnationLimit is <2 or >10) throw new ArgumentException("Stagnation limit must be between 2 and 10");
+        if(c.GitHub is not null) GitHubValidation.Validate(c.GitHub);
         _ = SourcePackage.ResolveRequiredFiles(c.PackageTemplate,c.RequiredFiles);
         if(c.TestArgs is null || c.TestArgs.Length>100 || c.TestArgs.Any(x=>x is null || x.Length>8000||x.Contains('\0'))) throw new ArgumentException("Invalid test arguments");
     }

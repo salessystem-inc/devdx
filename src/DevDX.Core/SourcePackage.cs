@@ -7,7 +7,9 @@ using System.Text.RegularExpressions;
 
 namespace DevDX.Core;
 
-public sealed record PackageContext(string JobId, int Attempt, int Iteration, string Version);
+public sealed record PackageContext(string JobId, int Attempt, int Iteration, string Version,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CommitSha = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Repository = null);
 public sealed record PackageReceipt(string Zip, string Sha256, string SourceSha256, PackageContext Context, int FileCount, string[] RequiredFiles);
 
 /// <summary>A language-independent, versioned envelope around an unchanged source snapshot.</summary>
@@ -60,6 +62,10 @@ public static class SourcePackage
         var index = context.Version.IndexOf(suffix, StringComparison.Ordinal);
         if (index >= 0 && context.Version[(index + suffix.Length)..] != context.Attempt + "." + context.Iteration)
             throw new InvalidDataException("Package version does not match attempt and iteration");
+        if ((context.CommitSha is null) != (context.Repository is null) || context.CommitSha is not null &&
+            (!Regex.IsMatch(context.CommitSha, @"\A[0-9a-f]{40}\z") ||
+             !Regex.IsMatch(context.Repository!, @"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\z")))
+            throw new InvalidDataException("Invalid source commit identity");
     }
 
     static bool Reserved(string path) => path.Split('/')[0].Equals(MetadataDirectory, StringComparison.OrdinalIgnoreCase);

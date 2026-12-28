@@ -1,5 +1,6 @@
 using DevDX.Core;
 using System.IO.Compression;
+if (await GitHubTransportRegression.TryRunFixture(args)) return;
 if (await EngineProbeRegression.TryRunFixture(args)) return;
 if (await ProviderRegression.TryRunFixture(args)) return;
 if (await RecoveryRegression.TryRunFixture(args)) return;
@@ -31,6 +32,10 @@ try
     SourcePackageRegression.Run(root);
     WorkspaceIntegrityRegression.Run(root);
     FindingRegression.Run();
+    GitHubCompatibilityRegression.Run();
+    await GitHubConnectorRegression.Run(root);
+    await GitHubTransportRegression.Run(root);
+    await GitHubEngineRegression.Run(root);
     await RecoveryRegression.Run(root);
     await RecoveryBoundaryRegression.Run(root);
     await ProtectedModeRegression.Run(root);

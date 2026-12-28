@@ -13,21 +13,24 @@
 
 DevDX is a local AI development orchestrator by Sales System Inc. It coordinates an Antigravity developer, a user-configured local test, independent Codex review, repair iterations and a fresh final review, then saves a complete source ZIP with evidence for human assessment.
 
-- **Version**: `v0.2.1` prerelease
+- **Version**: `v0.3.0` prerelease
 - **Distribution target**: Windows 11 x64; core/packaging CI runs on Windows and Ubuntu
 - **Author**: [Sales System Inc.](https://salessystem.co.jp/)
 - **Repository**: [salessystem-inc/devdx](https://github.com/salessystem-inc/devdx)
 - **License**: [MIT License](./LICENSE)
 
-## v0.2.1 fixes
+## New in v0.3.0
 
-This maintenance release retains v0.2.0 functionality and fixes recovery requiring completed-stage CLIs, inconsistent finding summaries/history, protected executable-mode changes, and Unix FIFO read hangs. It also verifies workspace-directory permissions and distribution ZIP types, modes and bundled documents. See the [v0.2.1 release notes](./docs/releases/v0.2.1.md) and [review record](./docs/REVIEW_v0.2.1.md).
+Connect development projects to **dedicated GitHub branches, pull requests and GitHub Actions**. DevDX freezes each candidate as a Git commit, requires matching CI and reviews, and saves a complete source ZIP with commit provenance for human assessment. Failed CI returns to the repair loop. GitHub integration is optional; existing local-only jobs remain available.
+
+See the [v0.3.0 release notes](./docs/releases/v0.3.0.md) and [implementation scope](./docs/IMPLEMENTATION.md).
 
 ## Key features — Auto-Loop
 
 | Feature | Behavior |
 |---|---|
 | **Development, tests and independent review** | Sends requirements and prior verification evidence to the developer, then tests and reviews each candidate. Loop and repeated-blocker limits stop unattended execution. |
+| **Development-project GitHub and CI** | Uses official GitHub CLI authentication to create candidate branches/PRs and check the configured workflow and required jobs against the same commit. |
 | **P0–P3 finding management** | Persists finding identifiers, severity, evidence, status and history. A developer's claim alone does not close a finding. |
 | **Fresh final review** | Runs a separate review after local tests and independent review pass. Blocking final findings return the candidate to the repair loop. |
 | **Standard complete source ZIPs** | Records the file list, hashes and candidate metadata, and verifies an extracted copy. Existing project licenses and documents are not silently replaced. |
@@ -40,8 +43,8 @@ Get the Windows build or complete source from [Releases](https://github.com/sale
 
 | File | Purpose |
 |---|---|
-| `DevDX_v0.2.1_Windows_x64.zip` | Portable Windows executable with the .NET runtime |
-| `DevDX_v0.2.1_COMPLETE_SOURCE.zip` | Source, tests, CI, distribution scripts and bilingual documentation |
+| `DevDX_v0.3.0_Windows_x64.zip` | Portable Windows executable with the .NET runtime |
+| `DevDX_v0.3.0_COMPLETE_SOURCE.zip` | Source, tests, CI, distribution scripts and bilingual documentation |
 | `SHA256SUMS.txt` | ZIP integrity checksums |
 
 Extract the Windows ZIP and run `DevDX.exe`. The app does not require the .NET SDK to start. Install the SDKs/tools required by your development project's build and tests separately. No signed installer is included.
@@ -55,6 +58,37 @@ Extract the Windows ZIP and run `DevDX.exe`. The app does not require the .NET S
 5. Review findings and evidence, and inspect the artifact folder when a candidate reaches `APPROVAL_REQUIRED`.
 
 Antigravity must support its official `stream-json` input/output mode. The Codex role uses ChatGPT sign-in. Authentication, models and quotas depend on the installed CLI and account. DevDX does not automate browser chats, switch accounts, circumvent quotas or silently fall back to a paid API.
+
+## Development-project GitHub and Actions
+
+Open **GitHub and Actions integration** on the **New job** tab to configure a project. Enabling it authorizes candidate source uploads, dedicated branches and pull requests, and CI triggering in the selected repository. Leave it unchecked for local-only development.
+
+1. Install the official [GitHub CLI](https://cli.github.com/) and sign in to `github.com` with `gh auth login`. Enter the absolute path to `gh.exe` in DevDX. No token needs to be entered into DevDX or stored in project source.
+2. Set the `owner/repository` and base branch. The imported folder/ZIP must match all Git-tracked base files byte for byte and by file mode. Line-ending conversion, missing files or uncommitted changes prevent initialization.
+3. Enter a workflow path such as `.github/workflows/ci.yml` and choose `push` or `workflow_dispatch`. For `push`, the workflow must accept dedicated `devdx/**` branches. For `workflow_dispatch`, the existing workflow must support that event.
+4. Enter one required CI job name per line. Matrix jobs require their **complete expanded names**, such as `build (windows-latest)`. At least one job is required.
+5. After starting, inspect **GitHub candidate and CI evidence** under **Jobs and quality** for the candidate commit, branch, PR, CI run and job outcomes.
+
+A [setup guide and .NET workflow example](./docs/GITHUB_SETUP.md) are included. For example, a trusted workflow can use the following triggers. A maintainer must review CI changes before starting development. The developer AI cannot weaken existing tests or workflows to make checks pass.
+
+```yaml
+on:
+  push:
+    branches: ["devdx/**"]
+  workflow_dispatch:
+```
+
+Each candidate gets a new `devdx/<job-id>/a<attempt>/i<iteration>` branch and pull request. Earlier candidates, including failures, remain available for inspection. Pull requests support human change review and merging; the quality gate uses the selected `push`/`workflow_dispatch` run. A successful `pull_request` merge-commit run alone does not prove the candidate commit passed.
+
+Integration supports existing repositories made of ordinary Git blobs. Git LFS, submodules and symlinks are unsupported. Windows source import does not preserve Unix executable bits, so a base containing executable files cannot satisfy the mode-match gate. Unsupported source is blocked rather than silently rewritten.
+
+The target is GitHub.com. A candidate supports up to 5,000 files and 16,000,000 bytes per file. Each API listing is bounded to 1,000 items; truncated trees or exceeded limits cannot pass. Earlier candidate branches/PRs are not automatically deleted or closed.
+
+The **same-commit gate** matches repository, branch, commit SHA, workflow, trigger event, run attempt and required job outcomes. Skipped, missing, cancelled or unfinished checks do not pass. CI failures supply job/step evidence to the repair loop. Raw CI logs are not automatically downloaded or forwarded to AI.
+
+Recovery reconciles persisted branch, PR and CI operations with remote state. An uncertain `workflow_dispatch` is not blindly sent again. Inspect authentication, rate-limit, connectivity or wait-timeout pauses before resuming.
+
+This version stops at a **candidate awaiting approval**. It does not merge PRs, publish development-project releases or deploy. If a merge changes the commit, revalidate the resulting source.
 
 ## Quality gates and findings
 
@@ -119,14 +153,14 @@ Main pushes and pull requests build and test on Windows/Ubuntu. High/critical Nu
 
 Before publication, source ZIP file types/modes are checked against Git; Windows ZIP paths/types/collisions and bundled document bytes are also verified. Publication uses a draft, verifies remote asset names/sizes/SHA-256 values and then publishes. A compatible partial draft can upload only missing assets; existing tags/assets are not overwritten. See [Actions](https://github.com/salessystem-inc/devdx/actions) for outcomes and [Releases](https://github.com/salessystem-inc/devdx/releases) for published files.
 
-This CI supports **development and distribution of DevDX itself**. Application integrations for development-project GitHub/Actions, Google Drive/MCP, TestDX and FTPDX/SSHDX/RemoDX remain future work.
+This CI supports **development and distribution of DevDX itself**, separately from the development-project GitHub/Actions integration described above. Google Drive/MCP, TestDX and FTPDX/SSHDX/RemoDX remain future work.
 
 ## Verification boundaries
 
 - Automated tests use fake agents and test subprocesses. Live authenticated paid-provider calls and physical Windows GUI operation require separate validation.
 - Local tests pass by process exit code. DevDX does not independently count tests, detect every skip or infer coverage. Raw output is not forwarded to another AI; a failed exit code is recorded.
 - Cancellation attempts to terminate the process tree and bounds cleanup time. Detached/orphan processes are not guaranteed to terminate. Use dedicated VMs/non-admin accounts.
-- API-key environment variables and GitHub tokens are removed from child processes, but cached credentials and CLI settings still need review. Prompts and working directories do not provide full OS isolation.
+- API-key environment variables and GitHub tokens are removed from AI/test child processes. The GitHub transport uses official gh authentication. Cached credentials and CLI settings still need review. Prompts and working directories do not provide full OS isolation.
 
 ## Documentation and contributions
 
