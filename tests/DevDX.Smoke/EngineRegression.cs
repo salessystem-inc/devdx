@@ -43,6 +43,49 @@ public static class EngineRegression
             Check(changed.Reviews == 0, "mutated test source does not reach review");
             var deletedId = await Execute(new ScenarioAgent { OnTest = w => File.Delete(Path.Combine(w, "app.txt")) });
             Check(Row(deletedId).Status == "FAILED" && Row(deletedId).Detail == "TEST_WORKSPACE_CHANGED", "deleted candidate file is detected");
+            // Permission-only changes can make a passing workspace differ from the delivered source.
+            foreach (var stage in new[] { "test", "review", "final" })
+            {
+                string? changedFile = null;
+                FileAttributes attributes = default;
+                UnixFileMode mode = default;
+                void ChangePermissions(string workspace)
+                {
+                    changedFile = Path.Combine(workspace, "app.txt");
+                    attributes = File.GetAttributes(changedFile);
+                    if (OperatingSystem.IsWindows()) File.SetAttributes(changedFile, attributes ^ FileAttributes.ReadOnly);
+                    else { mode = File.GetUnixFileMode(changedFile); File.SetUnixFileMode(changedFile, mode ^ UnixFileMode.UserExecute); }
+                }
+                try
+                {
+                    var permissionId = await Execute(new ScenarioAgent
+                    {
+                        OnTest = w => { if (stage == "test") ChangePermissions(w); },
+                        ReviewResult = (w, n) =>
+                        {
+                            if (stage == "review" && n == 1 || stage == "final" && n == 2) ChangePermissions(w);
+                            return new(true, []);
+                        }
+                    });
+                    Check(Row(permissionId).Status == "FAILED" && Row(permissionId).Detail == (stage == "test" ? "TEST_WORKSPACE_CHANGED" : "REVIEW_WORKSPACE_CHANGED"),
+                        stage + " permission-only source mutation cannot approve a candidate");
+                }
+                finally
+                {
+                    if (changedFile is not null)
+                    {
+                        if (OperatingSystem.IsWindows()) File.SetAttributes(changedFile, attributes);
+                        else File.SetUnixFileMode(changedFile, mode);
+                    }
+                }
+            }
+            var addedReviewOutput = await Execute(new ScenarioAgent { ReviewResult = (w, _) =>
+            {
+                Directory.CreateDirectory(Path.Combine(w, "node_modules"));
+                File.WriteAllText(Path.Combine(w, "node_modules", "generated.txt"), "review must remain read-only");
+                return new(true, []);
+            }});
+            Check(Row(addedReviewOutput).Status == "FAILED" && Row(addedReviewOutput).Detail == "REVIEW_WORKSPACE_CHANGED", "read-only review cannot hide writes in excluded paths");
             var outputsId = await Execute(new ScenarioAgent { OnTest = w =>
             {
                 Directory.CreateDirectory(Path.Combine(w, "TestResults"));
@@ -137,6 +180,8 @@ public static class EngineRegression
                 Check(rejected, "concurrent execution of the same job is rejected");
                 Check(Row(concurrentId).Attempt == 1, "duplicate execution cannot increment attempt");
                 var originalStatus = Row(concurrentId);
+                Check(new JobStore(store.Root).RecoverInterrupted() == 0 && Row(concurrentId) == originalStatus,
+                    "startup recovery in another GUI cannot pause a live runner");
                 var secondAgent = new ScenarioAgent();
                 var secondRejected = false;
                 try { await new Engine(new JobStore(store.Root), _ => secondAgent).Run(otherId, _ => { }, CancellationToken.None); }

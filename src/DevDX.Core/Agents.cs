@@ -175,7 +175,7 @@ public sealed class CliAgents(JobConfig config) : IAgents
     public const int MaxPath = 500;
     public const int MaxEvidence = 16000;
     public const string Schema = """
-        {"type":"object","additionalProperties":false,"required":["complete","findings"],"properties":{"complete":{"type":"boolean"},"findings":{"type":"array","maxItems":1000,"items":{"type":"object","additionalProperties":false,"required":["severity","title","path","evidence"],"properties":{"severity":{"type":"string","enum":["P0","P1","P2","P3"]},"title":{"type":"string","minLength":1,"maxLength":1000},"path":{"type":"string","minLength":1,"maxLength":500},"evidence":{"type":"string","minLength":1,"maxLength":16000}}}}}}
+        {"type":"object","additionalProperties":false,"required":["complete","findings","resolved"],"properties":{"complete":{"type":"boolean"},"findings":{"type":"array","maxItems":1000,"items":{"type":"object","additionalProperties":false,"required":["id","severity","title","path","evidence"],"properties":{"id":{"type":"string","pattern":"^(F[0-9]{6})?$","maxLength":7},"severity":{"type":"string","enum":["P0","P1","P2","P3"]},"title":{"type":"string","minLength":1,"maxLength":1000},"path":{"type":"string","minLength":1,"maxLength":500},"evidence":{"type":"string","minLength":1,"maxLength":16000}}}},"resolved":{"type":"array","maxItems":1000,"items":{"type":"object","additionalProperties":false,"required":["id","evidence"],"properties":{"id":{"type":"string","pattern":"^F[0-9]{6}$","minLength":7,"maxLength":7},"evidence":{"type":"string","minLength":1,"maxLength":16000}}}}}}
         """;
 
     static string FailureCode(string text)
@@ -311,19 +311,35 @@ public sealed class CliAgents(JobConfig config) : IAgents
             if (json.Length > ProcessRunner.OutputLimit) throw new InvalidDataException();
             using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 8 });
             var root = document.RootElement;
-            ExactProperties(root, "complete", "findings");
+            ExactProperties(root, "complete", "findings", "resolved");
             var complete = root.GetProperty("complete").GetBoolean();
             var findings = root.GetProperty("findings");
             if (findings.ValueKind != JsonValueKind.Array || findings.GetArrayLength() > MaxFindings) throw new InvalidDataException();
             var items = new List<Finding>();
             foreach (var finding in findings.EnumerateArray())
             {
-                ExactProperties(finding, "severity", "title", "path", "evidence");
+                ExactProperties(finding, "id", "severity", "title", "path", "evidence");
+                var idValue = finding.GetProperty("id");
+                if (idValue.ValueKind != JsonValueKind.String) throw new InvalidDataException();
+                var id = idValue.GetString()!;
+                if (id.Length != 0 && !Regex.IsMatch(id, @"\AF[0-9]{6}\z")) throw new InvalidDataException();
                 var severity = Text(finding, "severity", 2);
                 if (severity is not ("P0" or "P1" or "P2" or "P3")) throw new InvalidDataException();
-                items.Add(new(severity, Text(finding, "title", MaxTitle), Text(finding, "path", MaxPath), Text(finding, "evidence", MaxEvidence)));
+                items.Add(new(severity, Text(finding, "title", MaxTitle), Text(finding, "path", MaxPath), Text(finding, "evidence", MaxEvidence), id));
             }
-            return new(complete, items.ToArray());
+            var resolved = root.GetProperty("resolved");
+            if (resolved.ValueKind != JsonValueKind.Array || resolved.GetArrayLength() > MaxFindings) throw new InvalidDataException();
+            var resolutions = new List<FindingResolution>();
+            foreach (var item in resolved.EnumerateArray())
+            {
+                ExactProperties(item, "id", "evidence");
+                var id = Text(item, "id", 7);
+                if (!Regex.IsMatch(id, @"\AF[0-9]{6}\z")) throw new InvalidDataException();
+                resolutions.Add(new(id, Text(item, "evidence", MaxEvidence)));
+            }
+            var result = new Review(complete, items.ToArray(), resolutions.ToArray());
+            FindingTracker.ValidateReview(result);
+            return result;
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or InvalidDataException)
         {

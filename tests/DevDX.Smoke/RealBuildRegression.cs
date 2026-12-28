@@ -64,7 +64,10 @@ public static class RealBuildRegression
         using (var archive = ZipFile.OpenRead(candidate.Zip))
         {
             var names = archive.Entries.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
-            Check(names.SetEquals(originalManifest.Keys), "candidate contains every source file and no generated outputs");
+            var metadata = new[] { "README.txt", "package.json", "SOURCE_MANIFEST.sha256", "SOURCE_TREE.txt", "SOURCE_MODES.txt" }.Select(name => SourcePackage.MetadataDirectory + "/" + name);
+            Check(names.SetEquals(originalManifest.Keys.Concat(metadata)), "candidate contains every source file, exactly five metadata files and no generated outputs");
+            var receipt = SourcePackage.Verify(candidate.Zip);
+            Check(receipt.SourceSha256 == candidate.SourceSha256 && receipt.Context.JobId == id, "standard package provenance matches candidate report");
             Check(!names.Any(name => name.StartsWith("bin/Release/", StringComparison.Ordinal) || name.StartsWith("obj/Release/", StringComparison.Ordinal)), "compiled outputs excluded");
             Check(names.Contains("bin/console") && names.Contains("obj/handwritten.txt") && names.Contains("dist/keep.txt"), "handwritten bin/obj/dist files retained");
             using var logic = new StreamReader(archive.GetEntry("Logic.cs")!.Open());

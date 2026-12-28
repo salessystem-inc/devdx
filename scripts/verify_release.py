@@ -80,7 +80,7 @@ def verify(dist: pathlib.Path, commit: str, require_binary: bool = False,
     if require_binary:
         with zipfile.ZipFile(dist / binary_name) as archive:
             names = archive.namelist()
-            required = {"DevDX.exe", "LICENSE", "NOTICE", "README.md", "README.ja.md"}
+            required = {"DevDX.exe", "LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"}
             if len(names) != len(set(names)) or not required.issubset(names) or archive.testzip() is not None:
                 raise ValueError("Windows binary ZIP verification failed")
     print(f"PASS: v{version}, exact Git blobs for {len(tracked)} source files, commit {commit}")

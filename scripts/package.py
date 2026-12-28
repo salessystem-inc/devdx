@@ -244,7 +244,7 @@ def build_packages(root: pathlib.Path, binary: pathlib.Path | None = None) -> li
                 if path.is_file():
                     name = safe_name(path.relative_to(binary).as_posix())
                     binary_files[name] = path.read_bytes()
-            documents = {"LICENSE", "NOTICE", "README.md", "README.ja.md"}
+            documents = {"LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"}
             if not documents.issubset(files):
                 raise PackageError("Required binary distribution documents are missing from source")
             documents.update(name for name in files if name == "CHANGELOG.md" or name.startswith("docs/"))

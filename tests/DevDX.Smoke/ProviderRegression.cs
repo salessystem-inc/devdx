@@ -60,7 +60,9 @@ internal static class ProviderRegression
             Assert(args.Contains("exec") && args.Contains("--output-schema") && args.Contains("--skip-git-repo-check"), "Reviewer flags");
             Assert(args[Array.IndexOf(args,"--sandbox")+1] == "read-only" && args[Array.IndexOf(args,"--ask-for-approval")+1] == "never" && args[^1] == "-", "Read-only review with stdin");
             File.WriteAllText("received-review.txt", await Console.In.ReadToEndAsync(), Utf8);
-            File.WriteAllText(args[answerIndex+1], "{\"complete\":true,\"findings\":[{\"severity\":\"P3\",\"title\":\"表示の調整\",\"path\":\"src/app.cs\",\"evidence\":\"日本語の根拠\"}]}", Utf8); return true;
+            using var schema = JsonDocument.Parse(File.ReadAllText(args[Array.IndexOf(args,"--output-schema")+1]));
+            Assert(schema.RootElement.GetProperty("required").EnumerateArray().Any(x => x.GetString() == "resolved"), "Resolution schema provided to reviewer");
+            File.WriteAllText(args[answerIndex+1], "{\"complete\":true,\"findings\":[{\"id\":\"\",\"severity\":\"P3\",\"title\":\"表示の調整\",\"path\":\"src/app.cs\",\"evidence\":\"日本語の根拠\"}],\"resolved\":[]}", Utf8); return true;
         }
         if (args[0] != "--process-fixture") return false;
         switch (args[1])
@@ -97,7 +99,7 @@ internal static class ProviderRegression
         Assert(File.ReadAllText(Path.Combine(work,"received-developer.txt"),Utf8) == prompt, "Long UTF-8 developer prompt intact");
         await Failure(() => new CliAgents(cfg with { AgyModel = "early-error" }).Develop(work,prompt,CancellationToken.None), "PAUSED_QUOTA");
         var review = await agents.Review(work,"日本語のレビュー指示🙂",Path.Combine(work,"review-evidence"),CancellationToken.None);
-        Assert(review.Complete && review.Findings[0].Title == "表示の調整", "UTF-8 review answer");
+        Assert(review.Complete && review.Findings[0].Title == "表示の調整" && review.Findings[0].Id == "" && review.Resolved!.Length == 0, "UTF-8 review answer and lifecycle contract");
         Assert(File.ReadAllText(Path.Combine(work,"received-review.txt"),Utf8) == "日本語のレビュー指示🙂", "UTF-8 reviewer stdin");
         Assert(!(await agents.Test(work,CancellationToken.None)).Passed, "Nonzero test exit cannot pass");
         var unicode = "日本語\nemoji 🙂\nquotes \" \\ 終了";
@@ -141,18 +143,33 @@ internal static class ProviderRegression
     {
         foreach (var json in new[]
         {
-            "null", "[]", "{}", "{\"complete\":true,\"findings\":null}",
-            "{\"complete\":\"true\",\"findings\":[]}", "{\"complete\":true,\"findings\":[],\"error\":\"incomplete\"}",
-            "{\"complete\":false,\"complete\":true,\"findings\":[]}",
-            "{\"complete\":true,\"findings\":[{\"severity\":\"P1\",\"title\":\"bug\",\"path\":\"x\",\"evidence\":\"x\"}],\"findings\":[]}",
-            "{\"complete\":true,\"findings\":[{\"severity\":\"P3\",\"title\":\"x\",\"path\":\"x\",\"evidence\":\"x\",\"ignored\":true}]}",
-            "{\"complete\":true,\"findings\":[{\"severity\":\"P3\",\"title\":null,\"path\":\"x\",\"evidence\":\"x\"}]}"
+            "null", "[]", "{}", "{\"complete\":true,\"findings\":null,\"resolved\":[]}",
+            "{\"complete\":true,\"findings\":[]}",
+            "{\"complete\":\"true\",\"findings\":[],\"resolved\":[]}", "{\"complete\":true,\"findings\":[],\"resolved\":[],\"error\":\"incomplete\"}",
+            "{\"complete\":false,\"complete\":true,\"findings\":[],\"resolved\":[]}",
+            "{\"complete\":true,\"findings\":[{\"id\":\"\",\"severity\":\"P1\",\"title\":\"bug\",\"path\":\"x\",\"evidence\":\"x\"}],\"findings\":[],\"resolved\":[]}",
+            "{\"complete\":true,\"findings\":[{\"id\":\"\",\"severity\":\"P3\",\"title\":\"x\",\"path\":\"x\",\"evidence\":\"x\",\"ignored\":true}],\"resolved\":[]}",
+            "{\"complete\":true,\"findings\":[{\"id\":\"\",\"severity\":\"P3\",\"title\":null,\"path\":\"x\",\"evidence\":\"x\"}],\"resolved\":[]}",
+            "{\"complete\":true,\"findings\":[{\"severity\":\"P3\",\"title\":\"x\",\"path\":\"x\",\"evidence\":\"x\"}],\"resolved\":[]}",
+            "{\"complete\":true,\"findings\":[],\"resolved\":null}",
+            "{\"complete\":true,\"findings\":[],\"resolved\":[{\"id\":\"\",\"evidence\":\"verified\"}]}",
+            "{\"complete\":true,\"findings\":[],\"resolved\":[{\"id\":\"F000001\",\"evidence\":\" \"}]}",
+            "{\"complete\":true,\"findings\":[],\"resolved\":[{\"id\":\"F000001\",\"evidence\":\"fixed\",\"extra\":true}]}",
+            "{\"complete\":true,\"findings\":[],\"resolved\":[{\"id\":\"F000001\",\"evidence\":\"fixed\"},{\"id\":\"F000001\",\"evidence\":\"again\"}]}"
         }) await Failure(() => { CliAgents.Parse(json); return Task.CompletedTask; }, "INVALID_REVIEW_OUTPUT");
-        var longTitle = new { complete = true, findings = new[] { new { severity = "P3", title = new string('x',CliAgents.MaxTitle+1), path = "x", evidence = "x" } } };
+        var longTitle = new { complete = true, findings = new[] { new { id = "", severity = "P3", title = new string('x',CliAgents.MaxTitle+1), path = "x", evidence = "x" } }, resolved = Array.Empty<object>() };
         await Failure(() => { CliAgents.Parse(JsonSerializer.Serialize(longTitle)); return Task.CompletedTask; }, "INVALID_REVIEW_OUTPUT");
-        var many = new { complete = true, findings = Enumerable.Repeat(new { severity = "P3", title = "x", path = "x", evidence = "x" },CliAgents.MaxFindings+1).ToArray() };
+        var many = new { complete = true, findings = Enumerable.Repeat(new { id = "", severity = "P3", title = "x", path = "x", evidence = "x" },CliAgents.MaxFindings+1).ToArray(), resolved = Array.Empty<object>() };
         await Failure(() => { CliAgents.Parse(JsonSerializer.Serialize(many)); return Task.CompletedTask; }, "INVALID_REVIEW_OUTPUT");
-        Assert(!CliAgents.Parse("{\"complete\":false,\"findings\":[]}").Complete,"Incomplete review stays incomplete");
+        Assert(!CliAgents.Parse("{\"complete\":false,\"findings\":[],\"resolved\":[]}").Complete,"Incomplete review stays incomplete");
+        var known = CliAgents.Parse("{\"complete\":true,\"findings\":[{\"id\":\"F000001\",\"severity\":\"P2\",\"title\":\"still broken\",\"path\":\"src/app.cs\",\"evidence\":\"reproduced\"}],\"resolved\":[{\"id\":\"F000002\",\"evidence\":\"independently verified\"}]}");
+        Assert(known.Findings[0].Id == "F000001" && known.Resolved![0].Id == "F000002", "Known IDs and explicit resolution are parsed");
+        await Failure(() => { CliAgents.Parse("{\"complete\":false,\"findings\":[],\"resolved\":[{\"id\":\"F000001\",\"evidence\":\"claimed fixed\"}]}"); return Task.CompletedTask; }, "INCOMPLETE_REVIEW_RESOLUTION");
+        foreach (var badId in new[] { "F000001\n", "f000001", "1", "F0000001", " F000001" })
+        {
+            var invalid = new { complete = true, findings = new[] { new { id = badId, severity = "P2", title = "bug", path = "x", evidence = "x" } }, resolved = Array.Empty<object>() };
+            await Failure(() => { CliAgents.Parse(JsonSerializer.Serialize(invalid)); return Task.CompletedTask; }, "INVALID_REVIEW_OUTPUT");
+        }
         const string success = "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\"}}";
         CliAgents.ValidateDeveloperOutput(success);
         foreach (var json in new[]

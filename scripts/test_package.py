@@ -27,7 +27,7 @@ class PackagingRegression(unittest.TestCase):
         self.write(".gitignore", "dist/\npublish/\n__pycache__/\n/SOURCE_MANIFEST.sha256\n/SOURCE_TREE.txt\n/SOURCE_COMMIT.txt\n")
         self.write("VERSION", "0.1.23\n")
         self.write("app.txt", "line one\nline two\n")
-        for name in ("LICENSE", "NOTICE", "README.md", "README.ja.md"):
+        for name in ("LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"):
             self.write(name, "Document " + name + "\n")
         self.commit()
 
@@ -145,7 +145,7 @@ class PackagingRegression(unittest.TestCase):
         self.assertEqual([p.name for p in outputs], ["DevDX_v0.1.23_COMPLETE_SOURCE.zip", "DevDX_v0.1.23_Windows_x64.zip", "SHA256SUMS.txt"])
         with zipfile.ZipFile(outputs[1]) as archive:
             self.assertTrue(all(info.compress_type == zipfile.ZIP_DEFLATED for info in archive.infolist()))
-            for name in ("LICENSE", "NOTICE", "README.md", "README.ja.md"):
+            for name in ("LICENSE", "NOTICE", "README.md", "README.en.md", "README.ja.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"):
                 self.assertEqual(archive.read(name), self.git("show", "HEAD:" + name))
         for line in outputs[2].read_text().splitlines():
             expected, name = line.split("  ", 1)
