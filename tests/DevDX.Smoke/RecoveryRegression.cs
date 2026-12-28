@@ -117,7 +117,7 @@ public static class RecoveryRegression
             if (corruption == "zip") File.AppendAllText(Path.Combine(jobs.JobPath(id), cp.Frozen!.RelativeZip), "changed");
             else
             {
-                using var connection = new SqliteConnection("Data Source=" + Path.Combine(jobs.Root, "devdx.db")); connection.Open();
+                using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(jobs.Root, "devdx.db"), Pooling = false }.ToString()); connection.Open();
                 using var query = connection.CreateCommand();
                 query.CommandText = corruption == "config" ? "UPDATE jobs SET config=$value WHERE id=$id" : "UPDATE checkpoints SET document=$value WHERE id=$id";
                 query.Parameters.AddWithValue("$id", id);
@@ -134,7 +134,7 @@ public static class RecoveryRegression
         // Existing v0.1 data receives additive schema changes without losing jobs/events.
         var legacyRoot = Path.Combine(root, "legacy"); Directory.CreateDirectory(legacyRoot);
         var legacyId = Guid.NewGuid().ToString("N");
-        using (var connection = new SqliteConnection("Data Source=" + Path.Combine(legacyRoot, "devdx.db")))
+        using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(legacyRoot, "devdx.db"), Pooling = false }.ToString()))
         {
             connection.Open(); using var query = connection.CreateCommand();
             query.CommandText = """

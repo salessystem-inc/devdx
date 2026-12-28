@@ -37,6 +37,7 @@ try
     await RealBuildRegression.Run(root);
     Console.WriteLine("PASS: ZIP integrity, traversal, case collision, review validation, repair, final review, source isolation, protected tests, quota/retry, loop limit, cancellation");
 }
+catch(Exception error){Console.Error.WriteLine(error);throw;}
 finally{Directory.Delete(root,true);}
 sealed class Fake(bool changeProtected=false,bool quota=false):IAgents
 {
